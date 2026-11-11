@@ -8,12 +8,15 @@ mod editor;
 mod exec;
 mod icon;
 mod rules;
+mod theme;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IconName, WindowExt};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme, IconName, Sizable, Theme, ThemeMode, WindowExt,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -21,13 +24,54 @@ use desktop::Entry;
 use editor::Draft;
 use exec::{BoxChoice, Launch};
 
-const USAGE: &str = "usage: sandpad-ui [--new | LAUNCHER_ID] [--size WxH]
+const USAGE: &str = "usage: sandpad-ui [--new | LAUNCHER_ID] [--size WxH] [--theme MODE]
 
   LAUNCHER_ID   open that launcher (the .desktop file name without the
                 suffix) in the editor at start
   --new         start with the program picker for a new launcher
   --size WxH    the window size in pixels (default 1240x820)
+  --theme MODE  system (default: follow the desktop's light/dark setting),
+                light or dark; the footer switches it too
 ";
+
+/// Light or dark: the desktop's choice, or a fixed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+
+    fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::System => "System",
+            ThemeChoice::Light => "Light",
+            ThemeChoice::Dark => "Dark",
+        }
+    }
+
+    fn parse(s: &str) -> Option<ThemeChoice> {
+        match s {
+            "system" => Some(ThemeChoice::System),
+            "light" => Some(ThemeChoice::Light),
+            "dark" => Some(ThemeChoice::Dark),
+            _ => None,
+        }
+    }
+
+    /// Put the theme into effect for this window.
+    fn apply(self, window: &mut Window, cx: &mut App) {
+        match self {
+            ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
+            ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        }
+    }
+}
 
 /// What the command line asks the window to start with.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -35,6 +79,7 @@ struct Start {
     open: Option<String>,
     new: bool,
     size: Option<(f32, f32)>,
+    theme: ThemeChoice,
 }
 
 fn parse_args() -> Start {
@@ -60,6 +105,16 @@ fn parse_args() -> Start {
                     }
                 }
             }
+            "--theme" => {
+                let v = args.next().unwrap_or_default();
+                match ThemeChoice::parse(&v) {
+                    Some(t) => start.theme = t,
+                    None => {
+                        eprintln!("sandpad-ui: --theme wants system, light or dark, got '{v}'");
+                        std::process::exit(2);
+                    }
+                }
+            }
             _ if a.starts_with('-') => {
                 eprintln!("sandpad-ui: unknown option '{a}'\n{USAGE}");
                 std::process::exit(2);
@@ -76,6 +131,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            theme::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -94,7 +150,7 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut ui = SandpadUi::new(window, cx);
+                    let mut ui = SandpadUi::new(start.theme, window, cx);
                     if start.new {
                         ui.start_new(cx);
                     } else if let Some(id) = &start.open {
@@ -131,10 +187,26 @@ pub struct SandpadUi {
     search: Entity<InputState>,
     picker_search: Entity<InputState>,
     picker_box: Entity<InputState>,
+    theme: ThemeChoice,
 }
 
 impl SandpadUi {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(theme: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        theme.apply(window, cx);
+        // the desktop switching between light and dark reaches a window as an
+        // appearance change; followed only while the choice is "system"
+        let this = cx.weak_entity();
+        window
+            .observe_window_appearance(move |window, cx| {
+                this.update(cx, |ui, cx| {
+                    if ui.theme == ThemeChoice::System {
+                        ThemeChoice::System.apply(window, cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
         let mut observed = |cx: &mut Context<Self>, placeholder: &str, value: &str| {
             let placeholder = placeholder.to_string();
             let value = value.to_string();
@@ -158,7 +230,14 @@ impl SandpadUi {
             search,
             picker_search,
             picker_box,
+            theme,
         }
+    }
+
+    fn set_theme(&mut self, theme: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = theme;
+        theme.apply(window, cx);
+        cx.notify();
     }
 
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -294,15 +373,47 @@ impl SandpadUi {
                     }),
             )
             .child(
-                div()
+                h_flex()
+                    .items_center()
+                    .gap_2()
                     .px_4()
                     .py_2()
                     .border_t_1()
                     .border_color(cx.theme().sidebar_border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(desktop::user_applications_dir().display().to_string()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(desktop::user_applications_dir().display().to_string()),
+                    )
+                    .child(self.render_theme_switch(cx)),
             )
+    }
+
+    /// System / Light / Dark, the current one filled.
+    fn render_theme_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_0p5()
+            .children(ThemeChoice::ALL.into_iter().map(|choice| {
+                let active = self.theme == choice;
+                Button::new(choice.label())
+                    .small()
+                    .compact()
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.ghost())
+                    .label(choice.label())
+                    .tooltip(match choice {
+                        ThemeChoice::System => "follow the desktop's light/dark setting",
+                        ThemeChoice::Light => "light theme",
+                        ThemeChoice::Dark => "dark theme",
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_theme(choice, window, cx)),
+                    )
+            }))
     }
 
     fn render_entry_row(&self, ix: usize, e: &Entry, cx: &mut Context<Self>) -> AnyElement {
