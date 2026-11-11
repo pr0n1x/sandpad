@@ -1,0 +1,17 @@
+[package]
+name = "sandpad-ui"
+description = "Desktop launchers for sandpad: list, create and edit .desktop entries that run an app in a sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["sandbox", "bubblewrap", "desktop", "launcher", "gpui"]
+categories = ["gui", "os::linux-apis"]
+
+[[bin]]
+name = "sandpad-ui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true

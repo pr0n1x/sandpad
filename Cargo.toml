@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sandpad", "crates/askroot"]
+members = ["crates/sandpad", "crates/askroot", "crates/ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ authors = ["Maxim Makarov"]
 [workspace.dependencies]
 libc = "0.2"
 iced = "0.14"
+gpui-kit = "0.9.1"
 
 [profile.release]
 strip = true
