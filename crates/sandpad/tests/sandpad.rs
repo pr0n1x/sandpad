@@ -813,14 +813,27 @@ fn a_run_like_a_running_sandbox_joins_it() {
         lines(&s.sh(&[], "test -e /tmp/from-a && echo shared || echo own")),
         ["shared"]
     );
-    // -z ID: the name alone decides, whatever the options
+    // -z ID: the name finds the sandbox, and the options must be its own
     let mut n = hold(
         &s,
         &["-z", "one"],
         "touch /tmp/from-one; echo ready; exec sleep 30",
     );
     let see = "test -e /tmp/from-one && echo one || { test -e /tmp/from-a && echo a || echo own; }";
-    assert_eq!(lines(&s.sh(&["-zone", "-r", &s.path("ro")], see)), ["one"]);
+    assert_eq!(lines(&s.sh(&["-zone"], see)), ["one"]);
+    let o = s.sh(&["-zone", "-x", "-r", &s.path("ro")], see);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty(), "the command didn't run");
+    let e = stderr(&o);
+    assert!(
+        e.contains("sandbox 'one' is running with other options"),
+        "{e}"
+    );
+    assert!(e.contains("only the running one has: (nothing)"), "{e}");
+    assert!(
+        e.contains(&format!("only this run has: -x, -r {}", s.path("ro"))),
+        "{e}"
+    );
     assert_eq!(lines(&s.sh(&["--zygote=two"], see)), ["own"]);
     assert_eq!(lines(&s.sh(&["-s"], see)), ["own"]);
     assert_eq!(lines(&s.sh(&[], see)), ["a"]);
@@ -838,6 +851,105 @@ fn a_run_like_a_running_sandbox_joins_it() {
         lines(&s.sh(&[], "test -e /tmp/from-a && echo shared || echo own")),
         ["own"]
     );
+}
+
+#[test]
+fn a_named_sandbox_is_joined_by_the_same_options_in_another_order() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let s = Scratch::new("join-order");
+    for d in ["rw", "ro", "more"] {
+        fs::create_dir(s.dir.join(d)).unwrap();
+    }
+    let (rw, ro, more) = (s.path("rw"), s.path("ro"), s.path("more"));
+    let mut a = hold(
+        &s,
+        &[
+            "-z",
+            "ord",
+            "-w",
+            &rw,
+            "-r",
+            &ro,
+            "-w",
+            &more,
+            "-p",
+            "camera,usb",
+        ],
+        "touch /tmp/from-first; echo ready; exec sleep 30",
+    );
+    let see = "test -e /tmp/from-first && echo joined || echo own";
+    // binds and permissions shuffled, split and clustered differently
+    let o = s.sh(
+        &[
+            "-pusb",
+            "-w",
+            &more,
+            "-r",
+            &ro,
+            "--permissions=camera",
+            "--bind",
+            &rw,
+            "-zord",
+        ],
+        see,
+    );
+    assert_eq!(lines(&o), ["joined"], "{}", stderr(&o));
+    // the same order, one bind short: not the same options
+    let o = s.sh(
+        &["-z", "ord", "-w", &rw, "-r", &ro, "-p", "camera,usb"],
+        see,
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains(&format!("only the running one has: -w {more}")),
+        "{}",
+        stderr(&o)
+    );
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
+}
+
+#[test]
+fn a_named_sandbox_is_joined_by_the_same_ports_in_another_order() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    require!(
+        net_works(),
+        "pasta/nsenter/unshare or a default route is missing"
+    );
+    let s = Scratch::new("join-ports");
+    let p = 29000 + (std::process::id() % 2000) as u16;
+    let (one, two, three) = (p.to_string(), (p + 1).to_string(), format!("{}/udp", p + 2));
+    let mut a = hold(
+        &s,
+        &[
+            "-z",
+            "ports",
+            "-n",
+            "-l",
+            &format!("{one},{two}"),
+            "-l",
+            &three,
+        ],
+        "touch /tmp/from-first; echo ready; exec sleep 30",
+    );
+    let see = "test -e /tmp/from-first && echo joined || echo own";
+    // the list split up and reversed, -n last
+    let o = s.sh(
+        &["-l", &three, "-l", &two, "-zports", "-l", &one, "-n"],
+        see,
+    );
+    assert_eq!(lines(&o), ["joined"], "{}", stderr(&o));
+    let o = s.sh(&["-z", "ports", "-n", "-l", &one, "-l", &three], see);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains(&format!("only the running one has: -l {two}")),
+        "{}",
+        stderr(&o)
+    );
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
 }
 
 #[test]

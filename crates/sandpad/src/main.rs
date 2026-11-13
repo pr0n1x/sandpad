@@ -566,47 +566,75 @@ fn main() {
             app: provides.app.clone(),
         }
     };
-    let mut registry = (!opts.separate || opts.zygote.is_some()).then(|| {
-        if let Some(name) = &opts.zygote {
-            return join::Registry::open(&runtime, &join::key(&[format!("name={name}")]));
+    // the options that shape the sandbox, as one would type them: hashed
+    // into the key, and under -z recorded and compared with a later run's
+    let shape = {
+        let mut shape = vec![format!("-b {}", bx.path().display())];
+        let mut flag = |on: bool, option: &str| {
+            if on {
+                shape.push(option.to_string())
+            }
+        };
+        flag(opts.root, "--root");
+        flag(opts.askroot, "-p root");
+        flag(
+            opts.net,
+            &format!("-n{}", opts.out_if.as_deref().unwrap_or("")),
+        );
+        flag(opts.ipv6, "-6");
+        flag(opts.x11, "-x");
+        flag(opts.camera, "-p camera");
+        flag(opts.usb, "-p usb");
+        match &opts.listen {
+            cli::Listen::Auto => {}
+            cli::Listen::None => shape.push("-l none".into()),
+            // pasta gets all specs as one comma-separated list, so they
+            // are compared port by port, in no particular order
+            cli::Listen::Ports { tcp, udp } => {
+                let mut ports: Vec<String> = Vec::new();
+                for (specs, suffix) in [(tcp, ""), (udp, "/udp")] {
+                    for port in specs.iter().flat_map(|s| s.split(',')) {
+                        ports.push(format!("-l {port}{suffix}"));
+                    }
+                }
+                ports.sort();
+                ports.dedup();
+                shape.extend(ports);
+            }
         }
-        let mut parts = vec![
-            format!("box={}", bx.path().display()),
-            format!("root={}", opts.root),
-            format!("askroot={}", opts.askroot),
-            format!("net={}", opts.net),
-            format!("out_if={}", opts.out_if.as_deref().unwrap_or("")),
-            format!("ipv6={}", opts.ipv6),
-            format!("listen={:?}", opts.listen),
-            format!("x11={}", opts.x11),
-            format!("camera={}", opts.camera),
-            format!("usb={}", opts.usb),
-        ];
-        // one part per field: a path may contain anything but NUL, which
-        // is what separates parts, so joining fields with a ':' could make
-        // two different bind sets read the same
-        let mut binds: Vec<(bool, &Path, &Path)> = opts
+        // the symlink a bind was given through is a part of its own: a path
+        // may contain anything but NUL, which is what separates parts, so
+        // joining the two in one could make different bind sets read the same
+        let mut binds: Vec<(bool, &Path, Option<&Path>)> = opts
             .binds
             .iter()
-            .map(|b| {
-                (
-                    b.ro,
-                    b.real.as_path(),
-                    b.symlink_from.as_deref().unwrap_or(Path::new("")),
-                )
-            })
+            .map(|b| (b.ro, b.real.as_path(), b.symlink_from.as_deref()))
             .collect();
         binds.sort();
+        binds.dedup();
         for (ro, real, from) in binds {
-            parts.push(format!("bind.ro={ro}"));
-            parts.push(format!("bind.real={}", real.display()));
-            parts.push(format!("bind.from={}", from.display()));
+            shape.push(format!(
+                "{} {}",
+                if ro { "-r" } else { "-w" },
+                real.display()
+            ));
+            if let Some(from) = from {
+                shape.push(format!("(through the symlink {})", from.display()));
+            }
         }
-        join::Registry::open(&runtime, &join::key(&parts))
+        shape
+    };
+    let mut registry = (!opts.separate || opts.zygote.is_some()).then(|| {
+        let key = match &opts.zygote {
+            Some(name) => join::key(&[format!("name={name}")]),
+            None => join::key(&shape),
+        };
+        join::Registry::open(&runtime, &key)
     });
+    let named = opts.zygote.as_deref().map(|name| (name, shape.as_slice()));
     if let Some(target) = registry
         .as_ref()
-        .and_then(|r| r.find(!app_wrap.is_empty(), &needs))
+        .and_then(|r| r.find(!app_wrap.is_empty(), &needs, named))
     {
         drop(registry); // the lock: others may look while we run
                         // what of the bwrap command line concerns the command itself
@@ -642,7 +670,7 @@ fn main() {
         std::process::exit(code);
     }
     if let Some(r) = registry.as_mut() {
-        r.register(&provides);
+        r.register(&provides, &shape);
     }
     drop(registry);
     let askroot_host = askroot_socket.map(|sock| {

@@ -81,9 +81,34 @@ impl Provides {
     }
 }
 
+/// What to tell a `-z ID` run whose options aren't the running sandbox's:
+/// the options only one of the two has.
+fn mismatch(name: &str, running: &[String], ours: &[String]) -> String {
+    let only = |a: &[String], b: &[String]| {
+        let v: Vec<&str> = a
+            .iter()
+            .filter(|o| !b.contains(o))
+            .map(String::as_str)
+            .collect();
+        if v.is_empty() {
+            "(nothing)".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    format!(
+        "sandbox '{name}' is running with other options; not joining it\n  \
+         only the running one has: {}\n  only this run has: {}\n\
+         give the same options, stop that sandbox, or use another -z name",
+        only(running, ours),
+        only(ours, running)
+    )
+}
+
 /// The registry entries of a key, locked while they are read or written:
 /// one file per sandbox shape, `<key>-<what it has>`, holding the sandbox
-/// process's pid and start time and what it has.
+/// process's pid and start time, what it has, and on the lines after the
+/// first the options that shape it, NUL-separated.
 pub struct Registry {
     dir: PathBuf,
     key: String,
@@ -106,8 +131,9 @@ impl Registry {
         }
     }
 
-    /// The key's entries: path, pid, start time, what the sandbox has.
-    fn entries(&self) -> Vec<(PathBuf, i32, u64, Provides)> {
+    /// The key's entries: path, pid, start time, what the sandbox has, its
+    /// shaping options.
+    fn entries(&self) -> Vec<(PathBuf, i32, u64, Provides, Vec<String>)> {
         let prefix = format!("{}-", self.key);
         let mut out = Vec::new();
         for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -115,7 +141,13 @@ impl Registry {
                 continue;
             }
             let parse = |s: String| {
-                let mut it = s.split_whitespace();
+                let (head, shape) = s.split_once('\n').unwrap_or((&s, ""));
+                let shape: Vec<String> = shape
+                    .split('\0')
+                    .filter(|o| !o.is_empty())
+                    .map(String::from)
+                    .collect();
+                let mut it = head.split_whitespace();
                 let pid = it.next()?.parse::<i32>().ok()?;
                 let start = it.next()?.parse::<u64>().ok()?;
                 let snap = it.next()? == "snap=1";
@@ -124,10 +156,12 @@ impl Registry {
                     .strip_prefix("app=")
                     .filter(|a| !a.is_empty())
                     .map(PathBuf::from);
-                Some((pid, start, Provides { snap, app }))
+                Some((pid, start, Provides { snap, app }, shape))
             };
-            if let Some((pid, start, has)) = fs::read_to_string(e.path()).ok().and_then(parse) {
-                out.push((e.path(), pid, start, has));
+            if let Some((pid, start, has, shape)) =
+                fs::read_to_string(e.path()).ok().and_then(parse)
+            {
+                out.push((e.path(), pid, start, has, shape));
             }
         }
         out
@@ -138,18 +172,30 @@ impl Registry {
     /// is removed), and bwrap, its init and the app below it must exist.
     /// One still starting is waited for, 5 s at most. With `nested`, the
     /// app is expected in a user namespace of its own (the -n un-rooting)
-    /// and is waited for until it is.
-    pub fn find(&self, nested: bool, needs: &Provides) -> Option<Target> {
+    /// and is waited for until it is. With `named` (-z: the name and this
+    /// run's shaping options), a running sandbox shaped by other options
+    /// is not joined: the run stops, reporting the difference.
+    pub fn find(
+        &self,
+        nested: bool,
+        needs: &Provides,
+        named: Option<(&str, &[String])>,
+    ) -> Option<Target> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut starting = false;
-            for (path, pid, start, has) in self.entries() {
+            for (path, pid, start, has, shape) in self.entries() {
                 if !has.covers(needs) {
                     continue;
                 }
                 if starttime(pid) != Some(start) {
                     let _ = fs::remove_file(path); // gone, or the pid reused
                     continue;
+                }
+                if let Some((name, ours)) = named {
+                    if shape != ours {
+                        die(1, mismatch(name, &shape, ours));
+                    }
                 }
                 match target(pid, nested) {
                     Some(t) => return Some(t),
@@ -163,8 +209,9 @@ impl Registry {
         }
     }
 
-    /// Record this process as a sandbox of the key, with what it has.
-    pub fn register(&mut self, has: &Provides) {
+    /// Record this process as a sandbox of the key, with what it has and
+    /// the options that shape it.
+    pub fn register(&mut self, has: &Provides, shape: &[String]) {
         let me = std::process::id() as i32;
         let start = starttime(me).unwrap_or(0);
         let app = has.app.as_deref().unwrap_or(Path::new("")).display();
@@ -175,7 +222,11 @@ impl Registry {
         );
         let _ = fs::write(
             self.dir.join(name),
-            format!("{me} {start} snap={} app={app}", u8::from(has.snap)),
+            format!(
+                "{me} {start} snap={} app={app}\n{}",
+                u8::from(has.snap),
+                shape.join("\0")
+            ),
         );
     }
 }
@@ -446,6 +497,21 @@ mod tests {
         assert_ne!(a, key(&["net=true".into(), "box=/x".into()]));
         assert_ne!(a, key(&["box=/x".into()]));
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn mismatch_names_what_each_side_alone_has() {
+        let s = |v: &[&str]| v.iter().map(|o| o.to_string()).collect::<Vec<_>>();
+        let m = mismatch(
+            "ff",
+            &s(&["-b /b", "-n", "-x"]),
+            &s(&["-b /b", "-p camera"]),
+        );
+        assert!(m.contains("sandbox 'ff'"));
+        assert!(m.contains("only the running one has: -n, -x\n"));
+        assert!(m.contains("only this run has: -p camera\n"));
+        let m = mismatch("ff", &s(&["-n"]), &s(&[]));
+        assert!(m.contains("only this run has: (nothing)"));
     }
 
     #[test]

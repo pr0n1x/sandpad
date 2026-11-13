@@ -78,8 +78,9 @@ options:
                       shares that sandbox's processes, /tmp, IPC and
                       network, and ends with it
   -z, --zygote ID     the sandbox named ID: joined if it is running,
-                      started under that name otherwise. Later runs with
-                      the same ID join it whatever their other options
+                      started under that name otherwise. A later run with
+                      the same ID must give the same options: with other
+                      ones it stops, reporting the difference
   -w, --bind DIR      rw-bind DIR at its real path; repeatable
   -W, --workdir DIR   rw-bind DIR at its real path and start the app there
                       (in the last one if repeated)

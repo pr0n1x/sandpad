@@ -117,9 +117,12 @@ sandpad [-b NAME|DIR] --reset-system
   that shape it (see below); a `-s` run neither joins one nor is joined by
   later runs.
 - `-z ID`, `--zygote ID` — the sandbox named ID: joined if it is running,
-  started under that name otherwise. Later runs with the same ID join it
-  whatever their other options: `sandpad -z ff -b work -n firefox`, then
-  `sandpad -z ff sh` for a shell next to it.
+  started under that name otherwise: `sandpad -z ff -b work -n firefox`,
+  then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
+  for one set of options: a run with the same ID but other options that
+  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--root`)
+  doesn't join and doesn't start — it exits with status 1, listing the
+  options only the running sandbox has and the ones only the new run has.
 - `-w DIR`, `--bind DIR` — bind DIR read-write at its real path inside the
   sandbox; repeatable. This is the way to hand the app a specific
   project/data directory while the rest of `$HOME` stays hidden.
@@ -375,12 +378,13 @@ and is killed when the sandbox ends. `-s` starts a separate one as before.
 
 What has to match is every option that decides what the app would see
 inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
-`-x`, `-p`, `--root`. The command, `-d`, `-i` and the environment don't
+`-l`, `-x`, `-p`, `--root`. The command, `-d`, `-i` and the environment don't
 count. What a sandbox has because of its app — `/snap` for a snap, an app
 outside every bind bound in by itself (see below) — is recorded with it,
 and a command joins if the sandbox has what it needs: a shell joins a
-snap's sandbox, a snap doesn't join a shell's. `-z ID` replaces all of
-that with the name. A starting sandbox records its process under a hash of
+snap's sandbox, a snap doesn't join a shell's. `-z ID` finds the sandbox
+by the name instead, skips that last check, and refuses to join when the
+options differ. A starting sandbox records its process under a hash of
 the options (or the name) in `$XDG_RUNTIME_DIR/sandpad/`;
 a later run follows it down to bwrap's init
 and the app, and enters the app's namespaces with one `setns()` on its
