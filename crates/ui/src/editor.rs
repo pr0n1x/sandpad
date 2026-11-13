@@ -128,6 +128,8 @@ pub struct Draft {
     pub net: bool,
     pub iface: Choice,
     pub ipv6: bool,
+    /// -l specs of the launcher being edited, kept as they are
+    pub listen: Vec<String>,
     pub x11: bool,
     pub camera: bool,
     pub usb: bool,
@@ -337,6 +339,7 @@ impl Draft {
             net: false,
             iface: choice(window, cx, interfaces(), 0),
             ipv6: false,
+            listen: Vec::new(),
             x11: false,
             camera: false,
             usb: false,
@@ -399,6 +402,7 @@ impl Draft {
             .unwrap_or(0);
         self.iface = choice(window, cx, ifaces, ix);
         self.ipv6 = o.ipv6;
+        self.listen = o.listen.clone();
         self.x11 = o.x11;
         self.camera = o.camera;
         self.usb = o.usb;
@@ -494,6 +498,11 @@ impl Draft {
             net: self.net,
             out_if: if self.net { iface } else { None },
             ipv6: self.net && self.ipv6,
+            listen: if self.net {
+                self.listen.clone()
+            } else {
+                Vec::new()
+            },
             x11: self.x11,
             camera: self.camera,
             usb: self.usb,

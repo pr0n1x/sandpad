@@ -165,6 +165,8 @@ pub struct SandpadOpts {
     pub net: bool,
     pub out_if: Option<String>,
     pub ipv6: bool,
+    /// -l specs, verbatim and in order (the editor has no control for them)
+    pub listen: Vec<String>,
     pub x11: bool,
     pub camera: bool,
     pub usb: bool,
@@ -227,6 +229,7 @@ impl SandpadOpts {
                         o.out_if = attached.filter(|s| !s.is_empty());
                     }
                     "ipv6" => o.ipv6 = true,
+                    "listen" => o.listen.push(value()?),
                     "x11" => o.x11 = true,
                     "permissions" => o.permissions(&value()?)?,
                     "root" => o.root = true,
@@ -240,7 +243,7 @@ impl SandpadOpts {
                 let c = shorts[k];
                 let rest: String = shorts[k + 1..].iter().collect();
                 let attached = (!rest.is_empty()).then_some(rest);
-                let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z');
+                let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z' | 'l');
                 let mut value = || -> Option<String> {
                     attached.clone().or_else(|| {
                         let v = args.get(i).cloned();
@@ -256,6 +259,7 @@ impl SandpadOpts {
                     'z' => o.zygote = Some(value()?),
                     'a' => o.box_ = BoxChoice::PerApp,
                     '6' => o.ipv6 = true,
+                    'l' => o.listen.push(value()?),
                     'x' => o.x11 = true,
                     'n' => {
                         o.net = true;
@@ -328,6 +332,10 @@ impl SandpadOpts {
         }
         if self.ipv6 {
             a.push("-6".into());
+        }
+        for l in &self.listen {
+            a.push("-l".into());
+            a.push(l.clone());
         }
         if self.x11 {
             a.push("-x".into());

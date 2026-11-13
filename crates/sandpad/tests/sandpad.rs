@@ -964,6 +964,50 @@ fn root_permission_asks_the_host_and_runs_the_command_as_root() {
     assert!(stderr(&o).contains("denied"), "{}", stderr(&o));
 }
 
+/// Whether a TCP connect to the host's 127.0.0.1:`port` succeeds.
+fn connects(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )
+    .is_ok()
+}
+
+#[test]
+fn listen_picks_the_ports_forwarded_from_the_host() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    require!(
+        net_works(),
+        "pasta/nsenter/unshare or a default route is missing"
+    );
+    require!(have("python3"), "python3 is missing");
+    let (host, inside) = (27000 + (std::process::id() % 2000) as u16, 8000);
+    let serve = format!(
+        "python3 -m http.server {inside} >/dev/null 2>&1 & \
+         python3 -m http.server {host} >/dev/null 2>&1 & \
+         sleep 3; echo ready; exec sleep 30"
+    );
+    // the listed port is mapped in; the other one the app binds is not
+    let s = Scratch::new("listen");
+    let mut a = hold(&s, &["-n", "-l", &format!("{}:{inside}", host + 1)], &serve);
+    assert!(connects(host + 1), "the mapped port reaches the app");
+    assert!(!connects(host), "an unlisted port is not forwarded");
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
+    // none: nothing; auto, the default: whatever the app binds
+    let mut a = hold(&s, &["-s", "-n", "-l", "none"], &serve);
+    assert!(!connects(host));
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
+    let mut a = hold(&s, &["-s", "-n"], &serve);
+    assert!(connects(host), "auto forwards a bound port");
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
+}
+
 #[test]
 fn net_with_root_keeps_root() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");

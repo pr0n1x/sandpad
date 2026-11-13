@@ -171,7 +171,11 @@ fn main() {
     }
 
     let netconf = if opts.net {
-        Some(net::configure(opts.out_if.as_deref(), opts.ipv6))
+        Some(net::configure(
+            opts.out_if.as_deref(),
+            opts.ipv6,
+            &opts.listen,
+        ))
     } else {
         None
     };
@@ -573,6 +577,7 @@ fn main() {
             format!("net={}", opts.net),
             format!("out_if={}", opts.out_if.as_deref().unwrap_or("")),
             format!("ipv6={}", opts.ipv6),
+            format!("listen={:?}", opts.listen),
             format!("x11={}", opts.x11),
             format!("camera={}", opts.camera),
             format!("usb={}", opts.usb),

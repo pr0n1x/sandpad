@@ -4,6 +4,7 @@
 //! The app is held on bwrap's --block-fd until pasta has configured the
 //! network.
 
+use crate::cli::Listen;
 use crate::util::{die, output, run as run_tool};
 use std::ffi::OsString;
 use std::fs;
@@ -109,10 +110,29 @@ pub struct Net {
     /// DNS forwarding: pasta's resolver address inside, and how it forwards
     fwd_args: Vec<String>,
     dns_fwd: String,
+    /// -l: inbound port forwarding; empty leaves pasta's `auto`
+    listen_args: Vec<String>,
 }
 
-pub fn configure(out_if: Option<&str>, ipv6: bool) -> Net {
+/// pasta's -t/-u for -l. Listed ports are bound on the host's loopback
+/// only. pasta would forward a TCP port's UDP twin too unless -u is given,
+/// so both are always spelled out.
+fn listen_args(listen: &Listen) -> Vec<String> {
+    let spec = |ports: &[String]| match ports {
+        [] => "none".to_string(),
+        _ => format!("127.0.0.1/{}", ports.join(",")),
+    };
+    let (tcp, udp) = match listen {
+        Listen::Auto => return Vec::new(),
+        Listen::None => ("none".to_string(), "none".to_string()),
+        Listen::Ports { tcp, udp } => (spec(tcp), spec(udp)),
+    };
+    vec!["-t".into(), tcp, "-u".into(), udp]
+}
+
+pub fn configure(out_if: Option<&str>, ipv6: bool, listen: &Listen) -> Net {
     let mut net = Net {
+        listen_args: listen_args(listen),
         pasta_ip: if ipv6 { vec![] } else { vec!["-4".into()] },
         out_args: Vec::new(),
         fwd_args: vec!["--dns-forward".into(), "169.254.1.1".into()],
@@ -283,6 +303,7 @@ pub fn run(
         pasta.extend(net.pasta_ip.iter().cloned());
         pasta.extend(net.out_args.iter().cloned());
         pasta.extend(net.fwd_args.iter().cloned());
+        pasta.extend(net.listen_args.iter().cloned());
         pasta.extend([
             "--userns".into(),
             format!("/proc/{child_pid}/ns/user"),
@@ -394,12 +415,31 @@ mod tests {
 
     #[test]
     fn defaults_without_an_interface() {
-        let n = configure(None, false);
+        let n = configure(None, false, &Listen::Auto);
+        assert!(n.listen_args.is_empty());
         assert_eq!(n.pasta_ip, ["-4"]);
         assert!(n.out_args.is_empty());
         assert_eq!(n.fwd_args, ["--dns-forward", "169.254.1.1"]);
         assert_eq!(n.dns_fwd, "169.254.1.1");
-        assert!(configure(None, true).pasta_ip.is_empty());
+        assert!(configure(None, true, &Listen::Auto).pasta_ip.is_empty());
+    }
+
+    #[test]
+    fn listen_as_pasta_options() {
+        assert_eq!(listen_args(&Listen::None), ["-t", "none", "-u", "none"]);
+        let ports = Listen::Ports {
+            tcp: vec!["8080:80".into(), "9000-9010".into()],
+            udp: vec![],
+        };
+        assert_eq!(
+            listen_args(&ports),
+            ["-t", "127.0.0.1/8080:80,9000-9010", "-u", "none"]
+        );
+        let udp = Listen::Ports {
+            tcp: vec![],
+            udp: vec!["5353".into()],
+        };
+        assert_eq!(listen_args(&udp), ["-t", "none", "-u", "127.0.0.1/5353"]);
     }
 
     #[test]

@@ -95,7 +95,7 @@ on `PATH`. Nothing else needs them.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
 
@@ -160,6 +160,26 @@ sandpad [-b NAME|DIR] --reset-system
 - `-6`, `--ipv6` — with `-n`, also enable IPv6 in the sandbox network; the
   default is IPv4-only (pasta `-4`). On hosts with IPv6 disabled, pasta then
   prints `No routable interface for IPv6` and falls back to IPv4.
+- `-l SPEC`, `--listen SPEC` — with `-n`, which ports the app can listen on
+  as seen from the host (pasta's `-t`/`-u`); repeatable:
+    - `auto` (the default) — every port the app binds is forwarded from the
+      same port on the host, on *all* of the host's addresses, so it is
+      reachable from the LAN too. pasta rescans the sandbox's listening
+      sockets every second.
+    - `none` — no ports: the app can listen, but nothing outside reaches it.
+    - `PORTS` — only these, and only on the host's `127.0.0.1`:
+      `-l 8080`, a range `-l 8000-8010`, a list `-l 80,443`, a different
+      port inside `-l 8080:80` (host 8080 → the app's 80; ranges map onto
+      ranges of the same length, `8000-8010:9000-9010`), an exclusion
+      `-l 8000-8100,~8050`. TCP unless suffixed: `-l 5353/udp`. Specs add
+      up; a later `auto` or `none` drops the ones before it. The host side
+      is bound when the sandbox starts, so a port that is busy, or below
+      `net.ipv4.ip_unprivileged_port_start`, fails the launch.
+
+  The app sees forwarded connections as local ones, not the real peer's
+  address. `-l` covers the inbound direction only: whatever listens on the
+  host's own `127.0.0.1` stays reachable from inside under the same port
+  (pasta's `-T`/`-U auto`).
 - `-x`, `--x11` — pass the X11 socket for `$DISPLAY` (and the `$XAUTHORITY`
   cookie) through, for X11-only apps such as Qt builds without the Wayland
   plugin. Weakens isolation: X11 clients can snoop each other's windows and

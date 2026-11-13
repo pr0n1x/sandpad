@@ -49,7 +49,7 @@ impl CliError {
     }
 }
 
-const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
        sandpad [-b NAME|DIR] --reset-system";
 
 fn help() -> String {
@@ -94,6 +94,16 @@ options:
                       (-nenp39s0 / --net=enp39s0) traffic is pinned to that
                       interface, bypassing e.g. a WireGuard default route
   -6, --ipv6          with -n: also enable IPv6 (default is IPv4-only)
+  -l, --listen SPEC   with -n: which ports the app may listen on, as seen
+                      from the host; repeatable. SPEC is one of
+                        auto     every port the app binds, on all of the
+                                 host's addresses (the default)
+                        none     no ports
+                        PORTS    only these, on the host's 127.0.0.1:
+                                 8080, 8000-8010, 80,443, 8080:80 (host
+                                 port 8080 to the app's 80), 8000-8010:9000-9010,
+                                 8000-8100,~8050 (all but 8050); TCP, or
+                                 UDP with a /udp suffix (5353/udp)
   -x, --x11           pass the X11 socket and auth cookie through, for
                       X11-only apps (weakens isolation: X clients can snoop
                       each other)
@@ -134,6 +144,20 @@ pub struct Bind {
     pub symlink_from: Option<PathBuf>,
 }
 
+/// -l: which of the sandbox's ports the host forwards in.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub enum Listen {
+    /// whatever the app binds, on every host address (pasta's default)
+    #[default]
+    Auto,
+    None,
+    /// only these, on the host's loopback; in pasta's port syntax
+    Ports {
+        tcp: Vec<String>,
+        udp: Vec<String>,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct Opts {
     pub interactive: bool,
@@ -148,6 +172,7 @@ pub struct Opts {
     pub net: bool,
     pub out_if: Option<String>,
     pub ipv6: bool,
+    pub listen: Listen,
     pub x11: bool,
     pub camera: bool,
     pub usb: bool,
@@ -219,6 +244,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                     o.out_if = attached.filter(|s| !s.is_empty())
                 } // IFACE only attached: --net=IFACE
                 "ipv6" => o.ipv6 = true,
+                "listen" => listen(&mut o, &value(attached, &mut it, name)?)?,
                 "x11" => o.x11 = true,
                 "permissions" => permissions(&mut o, &value(attached, &mut it, name)?)?,
                 "root" => o.root = true,
@@ -235,7 +261,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
             let c = shorts[i];
             let rest: String = shorts[i + 1..].iter().collect();
             let attached = (!rest.is_empty()).then_some(rest);
-            let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z');
+            let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z' | 'l');
             match c {
                 'h' => return Err(CliError::Help),
                 'i' => o.interactive = true,
@@ -260,6 +286,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 'd' => o.chdir = Some(realpath_m(&PathBuf::from(value(attached, &mut it, "d")?))),
                 'b' => o.box_ = Some(value(attached, &mut it, "b")?),
                 'p' => permissions(&mut o, &value(attached, &mut it, "p")?)?,
+                'l' => listen(&mut o, &value(attached, &mut it, "l")?)?,
                 _ => return Err(CliError::usage(format!("invalid option -- '{c}'"))),
             }
             if takes_value {
@@ -272,7 +299,67 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
     if o.cmd.is_empty() && !o.reset {
         return Err(CliError::usage(""));
     }
+    if o.listen != Listen::Auto && !o.net {
+        return Err(CliError::usage("-l/--listen needs -n"));
+    }
     Ok(o)
+}
+
+/// -l auto|none|PORTS[/udp]: `auto` and `none` replace what came before,
+/// port specs add up.
+fn listen(o: &mut Opts, spec: &str) -> Result<(), CliError> {
+    match spec {
+        "auto" => o.listen = Listen::Auto,
+        "none" => o.listen = Listen::None,
+        _ => {
+            let (ports, is_udp) = match spec.strip_suffix("/udp") {
+                Some(p) => (p, true),
+                None => (spec.strip_suffix("/tcp").unwrap_or(spec), false),
+            };
+            if !valid_ports(ports) {
+                return Err(CliError::usage(format!(
+                    "bad --listen spec: {spec} (auto, none, or ports like 8080, 8000-8010, 8080:80, 80,443, 5353/udp)"
+                )));
+            }
+            if !matches!(o.listen, Listen::Ports { .. }) {
+                o.listen = Listen::Ports {
+                    tcp: Vec::new(),
+                    udp: Vec::new(),
+                };
+            }
+            if let Listen::Ports { tcp, udp } = &mut o.listen {
+                if is_udp { udp } else { tcp }.push(ports.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A comma-separated list of PORT, FIRST-LAST, either with :TARGET of the
+/// same length, and ~exclusions — pasta's syntax, minus the bind address.
+/// Exclusions alone would mean "every other port", so one inclusion is needed.
+fn valid_ports(spec: &str) -> bool {
+    // FIRST[-LAST] within 1..=65535; its length
+    fn range(r: &str) -> Option<u32> {
+        let (a, b) = r.split_once('-').unwrap_or((r, r));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        if !digits(a) || !digits(b) {
+            return None;
+        }
+        let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+        (1 <= a && a <= b && b <= 65535).then(|| b - a + 1)
+    }
+    let mut included = false;
+    spec.split(',').all(|part| {
+        if let Some(excluded) = part.strip_prefix('~') {
+            return range(excluded).is_some();
+        }
+        included = true;
+        match part.split_once(':') {
+            Some((host, inside)) => range(host).is_some() && range(host) == range(inside),
+            None => range(part).is_some(),
+        }
+    }) && included
 }
 
 /// -p NAME[,NAME...]: named grants of host resources, so new ones don't each
@@ -360,6 +447,69 @@ mod tests {
         );
         // -n takes only an attached interface: "-n eth0" means the app is eth0
         assert_eq!(parse_ok(&["-n", "eth0"]).cmd, ["eth0"]);
+    }
+
+    #[test]
+    fn listen_specs() {
+        assert_eq!(parse_ok(&["-n", "app"]).listen, Listen::Auto);
+        assert_eq!(parse_ok(&["-n", "-l", "none", "app"]).listen, Listen::None);
+        assert_eq!(
+            parse_ok(&["-nl", "none", "-l", "auto", "app"]).listen,
+            Listen::Auto
+        );
+        let o = parse_ok(&[
+            "-n",
+            "-l8080",
+            "--listen=80,443,8000-8010:9000-9010,~8005",
+            "--listen",
+            "5353/udp",
+            "-l",
+            "22:2222/tcp",
+            "app",
+        ]);
+        assert_eq!(
+            o.listen,
+            Listen::Ports {
+                tcp: vec![
+                    "8080".into(),
+                    "80,443,8000-8010:9000-9010,~8005".into(),
+                    "22:2222".into()
+                ],
+                udp: vec!["5353".into()],
+            }
+        );
+        // a keyword drops the ports before it
+        let o = parse_ok(&["-n", "-l", "80", "-l", "none", "-l", "81", "app"]);
+        assert_eq!(
+            o.listen,
+            Listen::Ports {
+                tcp: vec!["81".into()],
+                udp: vec![]
+            }
+        );
+        for bad in [
+            "",
+            "0",
+            "65536",
+            "80-70",
+            "80:",
+            "80-82:90",
+            "~80",
+            "a",
+            "80,,81",
+            "1.2.3.4/80",
+            "127.0.0.1:80",
+            "+80",
+            "80/sctp",
+        ] {
+            assert!(
+                matches!(parse_err(&["-n", "-l", bad, "app"]), CliError::Usage { message } if message.contains("bad --listen")),
+                "{bad}"
+            );
+        }
+        assert!(
+            matches!(parse_err(&["-l", "80", "app"]), CliError::Usage { message } if message.contains("needs -n"))
+        );
     }
 
     #[test]
