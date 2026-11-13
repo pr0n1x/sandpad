@@ -490,6 +490,15 @@ fn main() {
     } else {
         Vec::new()
     };
+    // -Z: the keeper right in front of the app, after everything that
+    // execs its way to it, so it is the process bwrap's init waits for
+    let mut last_wrap = bus_wrap.clone();
+    if opts.linger {
+        let (fd, a, inside) = join::zygote_args(&runtime);
+        args.extend(a);
+        data_fds.push(fd);
+        last_wrap.push(inside.to_string_lossy().into_owned());
+    }
     // -p root: the shim over sudo and pkexec, and the socket it reaches the
     // host by; the server behind it is bound once this run is known not to
     // join another sandbox (askroot_host below)
@@ -544,7 +553,7 @@ fn main() {
     let app_prefix: Vec<String> = app_wrap
         .iter()
         .chain(&tty_wrap)
-        .chain(&bus_wrap)
+        .chain(&last_wrap)
         .cloned()
         .collect();
 
@@ -575,6 +584,7 @@ fn main() {
                 shape.push(option.to_string())
             }
         };
+        flag(opts.linger, "--linger");
         flag(opts.root, "--root");
         flag(opts.askroot, "-p root");
         flag(
@@ -694,7 +704,7 @@ fn main() {
                 // nothing to clean up afterwards: become bwrap
                 let err = Command::new("bwrap")
                     .args(&args)
-                    .args(&bus_wrap)
+                    .args(&last_wrap)
                     .arg(&app)
                     .args(&app_args)
                     .exec();
@@ -703,7 +713,7 @@ fn main() {
             let mut child = Command::new("bwrap")
                 .args(&args)
                 .args(&tty_wrap)
-                .args(&bus_wrap)
+                .args(&last_wrap)
                 .arg(&app)
                 .args(&app_args)
                 .spawn()

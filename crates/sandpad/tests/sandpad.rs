@@ -854,6 +854,33 @@ fn a_run_like_a_running_sandbox_joins_it() {
 }
 
 #[test]
+fn linger_keeps_the_sandbox_for_the_commands_that_joined() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let s = Scratch::new("linger");
+    let mut first = hold(
+        &s,
+        &["--linger", "-z", "keep"],
+        "touch /tmp/from-first; echo ready; sleep 1; exit 7",
+    );
+    let mut joined = hold(
+        &s,
+        &["-Zz", "keep"],
+        "echo ready; sleep 3; test -e /tmp/from-first && touch \"$HOME/outlived\"",
+    );
+    // the first app is long gone when the joined command finishes, in the
+    // same sandbox; the first run waits for it and reports its own status
+    assert!(wait_for(&mut joined, Duration::from_secs(10)).success());
+    assert!(s.box_home().join("outlived").exists());
+    assert_eq!(
+        wait_for(&mut first, Duration::from_secs(10)).code(),
+        Some(7)
+    );
+    // nobody joined: it ends with the app, as without the option
+    let o = s.sh(&["-Z"], "sleep 0.2 & exit 3");
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+}
+
+#[test]
 fn a_named_sandbox_is_joined_by_the_same_options_in_another_order() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     let s = Scratch::new("join-order");

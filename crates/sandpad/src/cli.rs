@@ -49,7 +49,7 @@ impl CliError {
     }
 }
 
-const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
        sandpad [-b NAME|DIR] --reset-system";
 
 fn help() -> String {
@@ -81,6 +81,11 @@ options:
                       started under that name otherwise. A later run with
                       the same ID must give the same options: with other
                       ones it stops, reporting the difference
+  -Z, --linger        keep the sandbox until its last command exits: the
+                      app runs under a small init, so runs that joined
+                      outlive it. This run returns the app's status once
+                      they are done too. Without it the sandbox ends with
+                      its first app, taking the joined commands along
   -w, --bind DIR      rw-bind DIR at its real path; repeatable
   -W, --workdir DIR   rw-bind DIR at its real path and start the app there
                       (in the last one if repeated)
@@ -165,6 +170,8 @@ pub struct Opts {
     pub separate: bool,
     /// -z ID: the name under which this sandbox is joined
     pub zygote: Option<String>,
+    /// -Z: the sandbox outlives its first app while commands are joined
+    pub linger: bool,
     pub binds: Vec<Bind>,
     pub workdir: Option<PathBuf>,
     pub chdir: Option<PathBuf>,
@@ -240,6 +247,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 "app-box" => o.app_box = true,
                 "separate" => o.separate = true,
                 "zygote" => o.zygote = Some(value(attached, &mut it, name)?),
+                "linger" => o.linger = true,
                 "net" => {
                     o.net = true;
                     o.out_if = attached.filter(|s| !s.is_empty())
@@ -268,6 +276,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 'i' => o.interactive = true,
                 's' => o.separate = true,
                 'z' => o.zygote = Some(value(attached, &mut it, "z")?),
+                'Z' => o.linger = true,
                 'a' => o.app_box = true,
                 '6' => o.ipv6 = true,
                 'x' => o.x11 = true,
@@ -423,7 +432,10 @@ mod tests {
         assert_eq!(o.out_if.as_deref(), Some("enp39s0"));
         assert!(o.x11 && o.root);
         assert_eq!(o.cmd, ["app", "--flag", "-x"]); // the app's flags are its own
-        assert!(!o.separate && o.zygote.is_none());
+        assert!(!o.separate && o.zygote.is_none() && !o.linger);
+        assert!(parse_ok(&["--linger", "-z", "ff", "app"]).linger);
+        let o = parse_ok(&["-iZz", "ff", "app"]);
+        assert!(o.linger && o.interactive && o.zygote.as_deref() == Some("ff"));
         assert!(parse_ok(&["-s", "app"]).separate);
         assert!(parse_ok(&["--separate", "app"]).separate);
         assert_eq!(parse_ok(&["-zff", "app"]).zygote.as_deref(), Some("ff"));

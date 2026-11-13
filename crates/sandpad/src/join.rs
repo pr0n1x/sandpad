@@ -44,7 +44,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// Compiled by build.rs from zygote.c: --linger's keeper, which runs the
+/// app and keeps the sandbox for as long as joined commands are in it.
+static ZYGOTE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zygote"));
+
+/// The keeper's name under the sandbox's runtime dir.
+pub const ZYGOTE_NAME: &str = "sandpad-zygote";
+
+/// The keeper, handed to bwrap from memory and bound inside under the
+/// runtime dir; its path inside, to go right in front of the app.
+pub fn zygote_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, PathBuf) {
+    let inside = runtime.join(ZYGOTE_NAME);
+    let (fd, args) = crate::util::memfd_bind_args(ZYGOTE_NAME, ZYGOTE, "0755", &inside);
+    (fd, args, inside)
+}
+
 /// The running sandbox: its app, whose namespaces are the ones to join.
+/// (With --linger that process is the keeper; the namespaces are the same.)
 pub struct Target {
     pub app: i32,
 }

@@ -159,6 +159,8 @@ pub struct SandpadOpts {
     pub interactive: bool,
     pub separate: bool,
     pub zygote: Option<String>,
+    /// -Z (the editor has no control for it)
+    pub linger: bool,
     pub box_: BoxChoice,
     pub binds: Vec<Bind>,
     pub chdir: Option<String>,
@@ -209,6 +211,7 @@ impl SandpadOpts {
                     "interactive" => o.interactive = true,
                     "separate" => o.separate = true,
                     "zygote" => o.zygote = Some(value()?),
+                    "linger" => o.linger = true,
                     "bind" => o.binds.push(Bind {
                         kind: BindKind::Rw,
                         dir: value()?,
@@ -257,6 +260,7 @@ impl SandpadOpts {
                     'i' => o.interactive = true,
                     's' => o.separate = true,
                     'z' => o.zygote = Some(value()?),
+                    'Z' => o.linger = true,
                     'a' => o.box_ = BoxChoice::PerApp,
                     '6' => o.ipv6 = true,
                     'l' => o.listen.push(value()?),
@@ -318,6 +322,9 @@ impl SandpadOpts {
         if let Some(z) = &self.zygote {
             a.push("-z".into());
             a.push(z.clone());
+        }
+        if self.linger {
+            a.push("-Z".into());
         }
         match &self.box_ {
             BoxChoice::Default => {}

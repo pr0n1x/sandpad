@@ -128,6 +128,8 @@ pub struct Draft {
     pub net: bool,
     pub iface: Choice,
     pub ipv6: bool,
+    /// -Z of the launcher being edited, kept as it is
+    pub linger: bool,
     /// -l specs of the launcher being edited, kept as they are
     pub listen: Vec<String>,
     pub x11: bool,
@@ -340,6 +342,7 @@ impl Draft {
             iface: choice(window, cx, interfaces(), 0),
             ipv6: false,
             listen: Vec::new(),
+            linger: false,
             x11: false,
             camera: false,
             usb: false,
@@ -403,6 +406,7 @@ impl Draft {
         self.iface = choice(window, cx, ifaces, ix);
         self.ipv6 = o.ipv6;
         self.listen = o.listen.clone();
+        self.linger = o.linger;
         self.x11 = o.x11;
         self.camera = o.camera;
         self.usb = o.usb;
@@ -475,6 +479,7 @@ impl Draft {
             interactive: self.interactive,
             separate: self.separate,
             zygote: (!zygote.is_empty()).then_some(zygote),
+            linger: self.linger,
             box_: match self.box_mode {
                 1 if !box_name.is_empty() => BoxChoice::Named(box_name),
                 2 => BoxChoice::PerApp,

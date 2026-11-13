@@ -95,7 +95,7 @@ on `PATH`. Nothing else needs them.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
 
@@ -123,6 +123,20 @@ sandpad [-b NAME|DIR] --reset-system
   shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--root`)
   doesn't join and doesn't start — it exits with status 1, listing the
   options only the running sandbox has and the ones only the new run has.
+- `-Z`, `--linger` — keep the sandbox until its *last* command exits. A sandbox
+  normally is its first app's: bwrap's init, pid 1 of the pid namespace,
+  exits when that app does, and the kernel kills everything else in the
+  namespace — the commands of runs that joined included. With `-Z` the
+  app runs under a small keeper (embedded in the binary, bound inside from
+  memory) that outlives it for as long as joined commands are still there:
+  close the first program and the others go on. The first run itself stays
+  until then, since the network and the other helpers of the sandbox hang
+  off it, and then exits with its app's status; in a terminal it says so
+  and Ctrl-C ends the wait, and the sandbox with it. The sandbox's own
+  background processes (its session bus, what the app left running) don't
+  keep it up. Counts among the options that have to match for a join, so
+  give it to every run of the group: `sandpad -Z -z web -n firefox`
+  and `sandpad -Z -z web -n chromium` can be closed in either order.
 - `-w DIR`, `--bind DIR` — bind DIR read-write at its real path inside the
   sandbox; repeatable. This is the way to hand the app a specific
   project/data directory while the rest of `$HOME` stays hidden.
