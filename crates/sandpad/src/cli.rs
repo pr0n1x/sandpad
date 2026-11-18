@@ -319,8 +319,6 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
     Ok(o)
 }
 
-/// -l auto|none|PORTS[/udp]: `auto` and `none` replace what came before,
-/// port specs add up.
 /// -nIFACE: the first interface carries the default route, the ones after
 /// it only their own routes; a bare -n adds nothing
 fn net_if(o: &mut Opts, iface: Option<String>) {
@@ -332,6 +330,8 @@ fn net_if(o: &mut Opts, iface: Option<String>) {
     }
 }
 
+/// -l auto|none|PORTS[/udp]: `auto` and `none` replace what came before,
+/// port specs add up.
 fn listen(o: &mut Opts, spec: &str) -> Result<(), CliError> {
     match spec {
         "auto" => o.listen = Listen::Auto,

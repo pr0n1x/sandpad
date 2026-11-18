@@ -64,8 +64,9 @@ fn chosen(state: &Choice, cx: &App) -> Option<SharedString> {
     state.read(cx).selected_value().cloned()
 }
 
-/// Network interfaces to pin `-n` to.
-fn interfaces() -> Vec<SharedString> {
+/// The host's network interfaces, and `saved` — a launcher's own, which
+/// may be down right now (a VPN's) and must not get lost for that.
+fn interface_names(saved: &[&str]) -> Vec<SharedString> {
     let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -74,9 +75,16 @@ fn interfaces() -> Vec<SharedString> {
                 .collect()
         })
         .unwrap_or_default();
+    names.extend(saved.iter().map(|s| s.to_string()));
     names.sort();
+    names.dedup();
+    names.into_iter().map(SharedString::from).collect()
+}
+
+/// What `-n` can be pinned to: nothing, or one of the interfaces.
+fn interfaces(saved: &[&str]) -> Vec<SharedString> {
     std::iter::once("any (default route)".into())
-        .chain(names.into_iter().map(SharedString::from))
+        .chain(interface_names(saved))
         .collect()
 }
 
@@ -129,6 +137,8 @@ pub struct Draft {
     pub box_name: Entity<InputState>,
     pub net: bool,
     pub iface: Choice,
+    /// further -nIFACE: interfaces whose own routes are reachable as well
+    pub via: Vec<Choice>,
     pub ipv6: bool,
     pub linger: bool,
     /// -l: 0 auto, 1 none, 2 the ports listed in `listen_ports`
@@ -342,7 +352,8 @@ impl Draft {
             box_mode: 0,
             box_name: input(window, cx, "box name, or a directory", ""),
             net: false,
-            iface: choice(window, cx, interfaces(), 0),
+            iface: choice(window, cx, interfaces(&[]), 0),
+            via: Vec::new(),
             ipv6: false,
             listen_mode: 0,
             listen_ports: input(window, cx, "8080 8000-8010 8443:443 5353/udp", ""),
@@ -401,13 +412,19 @@ impl Draft {
             BoxChoice::PerApp => self.box_mode = 2,
         }
         self.net = o.net;
-        let ifaces = interfaces();
+        let saved: Vec<&str> = o.out_if.iter().map(String::as_str).collect();
+        let ifaces = interfaces(&saved);
         let ix = o
             .out_if
             .as_ref()
             .and_then(|i| ifaces.iter().position(|n| n.as_ref() == i))
             .unwrap_or(0);
         self.iface = choice(window, cx, ifaces, ix);
+        self.via = o
+            .via_ifs
+            .iter()
+            .map(|i| via_choice(Some(i), &[], window, cx))
+            .collect();
         self.ipv6 = o.ipv6;
         let (mode, ports) = listen_mode(&o.listen);
         self.listen_mode = mode;
@@ -456,6 +473,23 @@ impl Draft {
     pub fn add_bind(&mut self, window: &mut Window, cx: &mut Context<SandpadUi>) {
         let row = self.bind_row(BindKind::Rw, "", window, cx);
         self.binds.push(row);
+    }
+
+    /// One more interface, the first that isn't chosen yet.
+    pub fn add_via(&mut self, window: &mut Window, cx: &mut Context<SandpadUi>) {
+        let mut taken: Vec<SharedString> = self.via.iter().filter_map(|v| chosen(v, cx)).collect();
+        taken.extend(chosen(&self.iface, cx));
+        if interface_names(&[]).iter().any(|n| !taken.contains(n)) {
+            self.via.push(via_choice(None, &taken, window, cx));
+        }
+    }
+
+    /// Whether `-n` is pinned to an interface: only then can more be added.
+    fn pinned(&self, cx: &App) -> bool {
+        self.iface
+            .read(cx)
+            .selected_index(cx)
+            .is_some_and(|ix| ix.row > 0)
     }
 
     pub fn add_arg(&mut self, window: &mut Window, cx: &mut Context<SandpadUi>) {
@@ -507,6 +541,18 @@ impl Draft {
                 .collect(),
             chdir: Some(value(&self.chdir, cx)).filter(|d| !d.is_empty()),
             net: self.net,
+            via_ifs: if self.net && iface.is_some() {
+                let mut via: Vec<String> = Vec::new();
+                for v in self.via.iter().filter_map(|v| chosen(v, cx)) {
+                    let v = v.to_string();
+                    if Some(&v) != iface.as_ref() && !via.contains(&v) {
+                        via.push(v);
+                    }
+                }
+                via
+            } else {
+                Vec::new()
+            },
             out_if: if self.net { iface } else { None },
             ipv6: self.net && self.ipv6,
             listen: if self.net {
@@ -734,6 +780,23 @@ fn check(
             }
             cx.notify();
         }))
+}
+
+/// A select of a further interface: `iface` chosen, or the first one not in
+/// `taken`.
+fn via_choice(
+    iface: Option<&String>,
+    taken: &[SharedString],
+    window: &mut Window,
+    cx: &mut Context<SandpadUi>,
+) -> Choice {
+    let saved: Vec<&str> = iface.iter().map(|s| s.as_str()).collect();
+    let names = interface_names(&saved);
+    let ix = match iface {
+        Some(i) => names.iter().position(|n| n.as_ref() == i.as_str()),
+        None => names.iter().position(|n| !taken.contains(n)),
+    };
+    choice(window, cx, names, ix.unwrap_or(0))
 }
 
 fn remove_button(
@@ -1018,6 +1081,39 @@ impl Draft {
                                 .child(check("ipv6", "IPv6  -6", self.ipv6, cx, |d, v| d.ipv6 = v))
                         }),
                 ))
+                .when(self.net && self.pinned(cx), |el| {
+                    el.child(row(
+                        "Also via",
+                        v_flex()
+                            .gap_2()
+                            .children(self.via.iter().enumerate().map(|(ix, v)| {
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(220.)).child(Select::new(v)))
+                                    .child(remove_button(("via-rm", ix), cx, move |d| {
+                                        if ix < d.via.len() {
+                                            d.via.remove(ix);
+                                        }
+                                    }))
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(add_button(
+                                        "via-add",
+                                        "Add interface",
+                                        cx,
+                                        |d, w, cx| d.add_via(w, cx),
+                                    ))
+                                    .child(hint(
+                                        "its own routes only, e.g. a VPN's subnets  -nIFACE",
+                                        cx,
+                                    )),
+                            ),
+                    ))
+                })
                 .when(self.net, |el| {
                     el.child(row(
                         "Listen",

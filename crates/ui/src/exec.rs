@@ -199,6 +199,8 @@ pub struct SandpadOpts {
     pub chdir: Option<String>,
     pub net: bool,
     pub out_if: Option<String>,
+    /// further -nIFACE: interfaces whose own routes are reachable as well
+    pub via_ifs: Vec<String>,
     pub ipv6: bool,
     /// -l specs, verbatim and in order
     pub listen: Vec<String>,
@@ -262,7 +264,7 @@ impl SandpadOpts {
                     "app-box" => o.box_ = BoxChoice::PerApp,
                     "net" => {
                         o.net = true;
-                        o.out_if = attached.filter(|s| !s.is_empty());
+                        o.net_if(attached.filter(|s| !s.is_empty()));
                     }
                     "ipv6" => o.ipv6 = true,
                     "listen" => o.listen.push(value()?),
@@ -300,7 +302,7 @@ impl SandpadOpts {
                     'x' => o.x11 = true,
                     'n' => {
                         o.net = true;
-                        o.out_if = attached;
+                        o.net_if(attached);
                         break; // -nIFACE: the rest of the cluster is the interface
                     }
                     'w' => o.binds.push(Bind {
@@ -327,6 +329,17 @@ impl SandpadOpts {
             }
         }
         (i < args.len()).then_some((o, i))
+    }
+
+    /// -nIFACE: the first interface carries the default route, the ones
+    /// after it only their own routes; a bare -n adds nothing
+    fn net_if(&mut self, iface: Option<String>) {
+        let Some(iface) = iface else { return };
+        if self.out_if.is_none() {
+            self.out_if = Some(iface);
+        } else if self.out_if.as_ref() != Some(&iface) && !self.via_ifs.contains(&iface) {
+            self.via_ifs.push(iface);
+        }
     }
 
     fn permissions(&mut self, list: &str) -> Option<()> {
@@ -369,6 +382,10 @@ impl SandpadOpts {
         }
         if self.net {
             a.push(format!("-n{}", self.out_if.as_deref().unwrap_or("")));
+            // without a first interface a further one would become it
+            if self.out_if.is_some() {
+                a.extend(self.via_ifs.iter().map(|i| format!("-n{i}")));
+            }
         }
         if self.ipv6 {
             a.push("-6".into());
@@ -527,6 +544,17 @@ mod tests {
         assert_eq!(quote("has space"), "\"has space\"");
         assert_eq!(quote("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote("%u"), "%u");
+    }
+
+    #[test]
+    fn further_interfaces_round_trip() {
+        let l = Launch::parse("sandpad -neth0 --net=tun0 -n -ntun0 -neth0 -nwg0 app").unwrap();
+        assert_eq!(l.opts.out_if.as_deref(), Some("eth0"));
+        assert_eq!(l.opts.via_ifs, s(&["tun0", "wg0"]));
+        assert_eq!(l.opts.to_args(), s(&["-neth0", "-ntun0", "-nwg0"]));
+        let mut o = l.opts.clone();
+        o.out_if = None;
+        assert_eq!(o.to_args(), s(&["-n"]));
     }
 
     #[test]
