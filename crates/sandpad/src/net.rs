@@ -479,7 +479,9 @@ mod tests {
         assert!(n.out_args.is_empty());
         assert_eq!(n.fwd_args, ["--dns-forward", "169.254.1.1"]);
         assert_eq!(n.dns_fwd, "169.254.1.1");
-        assert!(configure(None, &[], true, &Listen::Auto).pasta_ip.is_empty());
+        assert!(configure(None, &[], true, &Listen::Auto)
+            .pasta_ip
+            .is_empty());
     }
 
     #[test]

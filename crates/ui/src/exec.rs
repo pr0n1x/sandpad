@@ -153,13 +153,46 @@ pub enum BoxChoice {
     PerApp,
 }
 
+/// What a launcher's -l specs amount to, as sandpad reads them: `auto` and
+/// `none` replace what came before, port specs add up. The mode (0 auto,
+/// 1 none, 2 listed ports) and the port specs.
+pub fn listen_mode(specs: &[String]) -> (usize, Vec<String>) {
+    let mut mode = 0;
+    let mut ports = Vec::new();
+    for s in specs {
+        match s.as_str() {
+            "auto" | "none" => {
+                mode = usize::from(s == "none");
+                ports.clear();
+            }
+            _ => {
+                mode = 2;
+                ports.push(s.clone());
+            }
+        }
+    }
+    (mode, ports)
+}
+
+/// The -l specs of a mode and the editor's port field (specs separated by
+/// spaces). "Listed ports" with nothing listed forwards nothing, rather
+/// than falling back to everything.
+pub fn listen_specs(mode: usize, ports: &str) -> Vec<String> {
+    let listed: Vec<String> = ports.split_whitespace().map(String::from).collect();
+    match mode {
+        0 => Vec::new(),
+        2 if !listed.is_empty() => listed,
+        _ => vec!["none".into()],
+    }
+}
+
 /// sandpad's options, as text. Mirrors `Opts` in crates/sandpad/src/cli.rs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SandpadOpts {
     pub interactive: bool,
     pub separate: bool,
     pub zygote: Option<String>,
-    /// -Z (the editor has no control for it)
+    /// -Z
     pub linger: bool,
     pub box_: BoxChoice,
     pub binds: Vec<Bind>,
@@ -167,7 +200,7 @@ pub struct SandpadOpts {
     pub net: bool,
     pub out_if: Option<String>,
     pub ipv6: bool,
-    /// -l specs, verbatim and in order (the editor has no control for them)
+    /// -l specs, verbatim and in order
     pub listen: Vec<String>,
     pub x11: bool,
     pub camera: bool,
@@ -494,6 +527,28 @@ mod tests {
         assert_eq!(quote("has space"), "\"has space\"");
         assert_eq!(quote("a\"b"), "\"a\\\"b\"");
         assert_eq!(quote("%u"), "%u");
+    }
+
+    #[test]
+    fn listen_and_linger_round_trip() {
+        let l = Launch::parse("sandpad -Z -n -l 8080 --listen=80,443 -l 5353/udp app").unwrap();
+        assert!(l.opts.linger && l.opts.net);
+        assert_eq!(l.opts.listen, s(&["8080", "80,443", "5353/udp"]));
+        assert_eq!(
+            l.opts.to_args(),
+            s(&["-Z", "-n", "-l", "8080", "-l", "80,443", "-l", "5353/udp"])
+        );
+        assert_eq!(listen_specs(0, "80"), s(&[]));
+        assert_eq!(listen_specs(1, "80"), s(&["none"]));
+        assert_eq!(listen_specs(2, " 80  81/udp "), s(&["80", "81/udp"]));
+        assert_eq!(listen_specs(2, "  "), s(&["none"]));
+        assert_eq!(listen_mode(&[]), (0, vec![]));
+        assert_eq!(listen_mode(&s(&["80", "auto"])), (0, vec![]));
+        assert_eq!(listen_mode(&s(&["80", "none"])), (1, vec![]));
+        assert_eq!(
+            listen_mode(&s(&["none", "80", "81/udp"])),
+            (2, s(&["80", "81/udp"]))
+        );
     }
 
     #[test]

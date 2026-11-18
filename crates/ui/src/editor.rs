@@ -18,7 +18,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::desktop::{DesktopFile, Entry, MAIN};
-use crate::exec::{self, Bind, BindKind, BoxChoice, Launch, SandpadOpts, FIELD_CODES};
+use crate::exec::{
+    self, listen_mode, listen_specs, Bind, BindKind, BoxChoice, Launch, SandpadOpts, FIELD_CODES,
+};
 use crate::icon;
 use crate::rules::{self, Family};
 use crate::SandpadUi;
@@ -128,10 +130,11 @@ pub struct Draft {
     pub net: bool,
     pub iface: Choice,
     pub ipv6: bool,
-    /// -Z of the launcher being edited, kept as it is
     pub linger: bool,
-    /// -l specs of the launcher being edited, kept as they are
-    pub listen: Vec<String>,
+    /// -l: 0 auto, 1 none, 2 the ports listed in `listen_ports`
+    pub listen_mode: usize,
+    /// -l port specs, separated by spaces
+    pub listen_ports: Entity<InputState>,
     pub x11: bool,
     pub camera: bool,
     pub usb: bool,
@@ -341,7 +344,8 @@ impl Draft {
             net: false,
             iface: choice(window, cx, interfaces(), 0),
             ipv6: false,
-            listen: Vec::new(),
+            listen_mode: 0,
+            listen_ports: input(window, cx, "8080 8000-8010 8443:443 5353/udp", ""),
             linger: false,
             x11: false,
             camera: false,
@@ -405,7 +409,9 @@ impl Draft {
             .unwrap_or(0);
         self.iface = choice(window, cx, ifaces, ix);
         self.ipv6 = o.ipv6;
-        self.listen = o.listen.clone();
+        let (mode, ports) = listen_mode(&o.listen);
+        self.listen_mode = mode;
+        self.set_text(&self.listen_ports.clone(), &ports.join(" "), window, cx);
         self.linger = o.linger;
         self.x11 = o.x11;
         self.camera = o.camera;
@@ -504,7 +510,7 @@ impl Draft {
             out_if: if self.net { iface } else { None },
             ipv6: self.net && self.ipv6,
             listen: if self.net {
-                self.listen.clone()
+                listen_specs(self.listen_mode, &value(&self.listen_ports, cx))
             } else {
                 Vec::new()
             },
@@ -1012,6 +1018,36 @@ impl Draft {
                                 .child(check("ipv6", "IPv6  -6", self.ipv6, cx, |d, v| d.ipv6 = v))
                         }),
                 ))
+                .when(self.net, |el| {
+                    el.child(row(
+                        "Listen",
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                RadioGroup::horizontal("listen-mode")
+                                    .selected_index(Some(self.listen_mode))
+                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                        if let Some(d) = this.draft.as_mut() {
+                                            d.listen_mode = *ix;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Radio::new("listen-auto")
+                                            .label("any port, from the LAN too"),
+                                    )
+                                    .child(Radio::new("listen-none").label("none  -l none"))
+                                    .child(
+                                        Radio::new("listen-ports")
+                                            .label("listed ports, on localhost  -l"),
+                                    ),
+                            )
+                            .when(self.listen_mode == 2, |el| {
+                                el.child(div().flex_1().child(Input::new(&self.listen_ports)))
+                            }),
+                    ))
+                })
                 .child(row(
                     "Permissions",
                     h_flex()
@@ -1060,7 +1096,14 @@ impl Draft {
                             |d, v| d.interactive = v,
                         ))
                         .child(hint("zygote  -z", cx))
-                        .child(div().w(px(160.)).child(Input::new(&self.zygote))),
+                        .child(div().w(px(160.)).child(Input::new(&self.zygote)))
+                        .child(check(
+                            "linger",
+                            "outlive the first app  -Z",
+                            self.linger,
+                            cx,
+                            |d, v| d.linger = v,
+                        )),
                 ))
                 .child(row(
                     "Bind dirs",
