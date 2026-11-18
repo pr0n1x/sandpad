@@ -112,6 +112,23 @@ pub struct Net {
     dns_fwd: String,
     /// -l: inbound port forwarding; empty leaves pasta's `auto`
     listen_args: Vec<String>,
+    /// further -nIFACE: interfaces mirrored inside for their own routes
+    via_ifs: Vec<String>,
+}
+
+/// A further -nIFACE gets a pasta of its own, mirroring IFACE with its
+/// routes (the default one is removed afterwards). Unlike the first
+/// interface's, its sockets aren't pinned: the routes copied from the host
+/// lead through IFACE there as well, and unpinned sockets reach the host's
+/// loopback resolver — so this pasta is also the one forwarding DNS, split
+/// DNS of a VPN included. Ports stay with the first pasta
+fn via_args(iface: &str, first: bool, dns_fwd: &str) -> Vec<String> {
+    let mut args = vec!["-i".to_string(), iface.into()];
+    if first {
+        args.extend(["--dns-forward".into(), dns_fwd.into()]);
+    }
+    args.extend(["-t", "none", "-u", "none", "-T", "none", "-U", "none"].map(String::from));
+    args
 }
 
 /// pasta's -t/-u for -l. Listed ports are bound on the host's loopback
@@ -130,17 +147,20 @@ fn listen_args(listen: &Listen) -> Vec<String> {
     vec!["-t".into(), tcp, "-u".into(), udp]
 }
 
-pub fn configure(out_if: Option<&str>, ipv6: bool, listen: &Listen) -> Net {
+pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &Listen) -> Net {
     let mut net = Net {
         listen_args: listen_args(listen),
         pasta_ip: if ipv6 { vec![] } else { vec!["-4".into()] },
         out_args: Vec::new(),
         fwd_args: vec!["--dns-forward".into(), "169.254.1.1".into()],
         dns_fwd: "169.254.1.1".into(),
+        via_ifs: via_ifs.to_vec(),
     };
     let Some(iface) = out_if else { return net };
-    if !Path::new("/sys/class/net").join(iface).exists() {
-        die(1, format!("no such interface: {iface}"));
+    for iface in std::iter::once(iface).chain(via_ifs.iter().map(String::as_str)) {
+        if !Path::new("/sys/class/net").join(iface).exists() {
+            die(1, format!("no such interface: {iface}"));
+        }
     }
     // SO_BINDTODEVICE pins pasta's host sockets to IFACE, so its traffic
     // bypasses e.g. a WireGuard fwmark default route and leaves through IFACE
@@ -152,6 +172,11 @@ pub fn configure(out_if: Option<&str>, ipv6: bool, listen: &Listen) -> Net {
     ];
     if ipv6 {
         net.out_args.extend(["--outbound-if6".into(), iface.into()]);
+    }
+    if !via_ifs.is_empty() {
+        // DNS is the first further interface's pasta's, see via_args
+        net.fwd_args.clear();
+        return net;
     }
     // pinned sockets can't reach a loopback resolver (systemd-resolved's
     // 127.0.0.53 stub, pasta's default --dns-host from /etc/resolv.conf), so
@@ -315,6 +340,39 @@ pub fn run(
             kill_all(&[child_pid, child.id() as i32]);
             die(1, "pasta failed (is the passt package installed?)");
         }
+        let in_netns = |cmd: &[&str]| {
+            Command::new("nsenter")
+                .args(["--preserve-credentials", "-U", "-n", "-t"])
+                .arg(child_pid.to_string())
+                .args(cmd)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        for (n, iface) in net.via_ifs.iter().enumerate() {
+            let mut pasta = vec!["--config-net".to_string(), "--quiet".into()];
+            pasta.extend(net.pasta_ip.iter().cloned());
+            pasta.extend(via_args(iface, n == 0, &net.dns_fwd));
+            pasta.extend([
+                "--userns".into(),
+                format!("/proc/{child_pid}/ns/user"),
+                "--netns".into(),
+                format!("/proc/{child_pid}/ns/net"),
+            ]);
+            let pasta_ref: Vec<&str> = pasta.iter().map(String::as_str).collect();
+            if !run_tool("pasta", &pasta_ref) {
+                kill_all(&[child_pid, child.id() as i32]);
+                die(1, format!("pasta failed for {iface}"));
+            }
+            // the default route stays the first interface's; the host may
+            // have several through this one (metrics), so until none is left
+            for family in ["-4", "-6"] {
+                while in_netns(&["ip", family, "route", "del", "default", "dev", iface]) {}
+            }
+            if n == 0 {
+                in_netns(&["ip", "route", "add", &net.dns_fwd, "dev", iface]);
+            }
+        }
 
         // a fresh netns has net.ipv4.ping_group_range empty, and modern ping
         // drops its file caps and only tries unprivileged ICMP datagram
@@ -415,13 +473,27 @@ mod tests {
 
     #[test]
     fn defaults_without_an_interface() {
-        let n = configure(None, false, &Listen::Auto);
+        let n = configure(None, &[], false, &Listen::Auto);
         assert!(n.listen_args.is_empty());
         assert_eq!(n.pasta_ip, ["-4"]);
         assert!(n.out_args.is_empty());
         assert_eq!(n.fwd_args, ["--dns-forward", "169.254.1.1"]);
         assert_eq!(n.dns_fwd, "169.254.1.1");
-        assert!(configure(None, true, &Listen::Auto).pasta_ip.is_empty());
+        assert!(configure(None, &[], true, &Listen::Auto).pasta_ip.is_empty());
+    }
+
+    #[test]
+    fn further_interfaces() {
+        let n = configure(Some("lo"), &["lo".into()], false, &Listen::Auto);
+        assert_eq!(n.out_args, ["-i", "lo", "--outbound-if4", "lo"]);
+        assert!(n.fwd_args.is_empty()); // DNS moves to the further interface
+        assert_eq!(
+            via_args("tun0", true, "169.254.1.1")[..4],
+            ["-i", "tun0", "--dns-forward", "169.254.1.1"]
+        );
+        let later = via_args("tun1", false, "169.254.1.1");
+        assert_eq!(later[..3], ["-i", "tun1", "-t"]);
+        assert!(!later.contains(&"--dns-forward".to_string()));
     }
 
     #[test]

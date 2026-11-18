@@ -173,6 +173,7 @@ fn main() {
     let netconf = if opts.net {
         Some(net::configure(
             opts.out_if.as_deref(),
+            &opts.via_ifs,
             opts.ipv6,
             &opts.listen,
         ))
@@ -591,6 +592,9 @@ fn main() {
             opts.net,
             &format!("-n{}", opts.out_if.as_deref().unwrap_or("")),
         );
+        for via in &opts.via_ifs {
+            flag(true, &format!("-n{via}"));
+        }
         flag(opts.ipv6, "-6");
         flag(opts.x11, "-x");
         flag(opts.camera, "-p camera");

@@ -98,7 +98,9 @@ options:
   -n, --net[IFACE]    outbound networking via pasta (rootless NAT); snap
                       apps run as fake root inside. With an attached IFACE
                       (-nenp39s0 / --net=enp39s0) traffic is pinned to that
-                      interface, bypassing e.g. a WireGuard default route
+                      interface, bypassing e.g. a WireGuard default route;
+                      further -nIFACE (-nenp39s0 -ntun0) add the routes of
+                      those interfaces, e.g. a VPN's subnets
   -6, --ipv6          with -n: also enable IPv6 (default is IPv4-only)
   -l, --listen SPEC   with -n: which ports the app may listen on, as seen
                       from the host; repeatable. SPEC is one of
@@ -179,6 +181,8 @@ pub struct Opts {
     pub app_box: bool,
     pub net: bool,
     pub out_if: Option<String>,
+    /// further -nIFACE: interfaces whose own routes are reachable as well
+    pub via_ifs: Vec<String>,
     pub ipv6: bool,
     pub listen: Listen,
     pub x11: bool,
@@ -250,7 +254,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 "linger" => o.linger = true,
                 "net" => {
                     o.net = true;
-                    o.out_if = attached.filter(|s| !s.is_empty())
+                    net_if(&mut o, attached.filter(|s| !s.is_empty()))
                 } // IFACE only attached: --net=IFACE
                 "ipv6" => o.ipv6 = true,
                 "listen" => listen(&mut o, &value(attached, &mut it, name)?)?,
@@ -282,7 +286,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 'x' => o.x11 = true,
                 'n' => {
                     o.net = true;
-                    o.out_if = attached;
+                    net_if(&mut o, attached);
                     i = shorts.len();
                     continue;
                 } // -nIFACE: the rest is the interface
@@ -317,6 +321,17 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
 
 /// -l auto|none|PORTS[/udp]: `auto` and `none` replace what came before,
 /// port specs add up.
+/// -nIFACE: the first interface carries the default route, the ones after
+/// it only their own routes; a bare -n adds nothing
+fn net_if(o: &mut Opts, iface: Option<String>) {
+    let Some(iface) = iface else { return };
+    if o.out_if.is_none() {
+        o.out_if = Some(iface);
+    } else if o.out_if.as_ref() != Some(&iface) && !o.via_ifs.contains(&iface) {
+        o.via_ifs.push(iface);
+    }
+}
+
 fn listen(o: &mut Opts, spec: &str) -> Result<(), CliError> {
     match spec {
         "auto" => o.listen = Listen::Auto,
@@ -458,6 +473,10 @@ mod tests {
             parse_ok(&["--net=eth0", "app"]).out_if.as_deref(),
             Some("eth0")
         );
+        // the first interface is the default route, later ones add their routes
+        let o = parse_ok(&["-neth0", "--net=tun0", "-n", "-ntun0", "-neth0", "app"]);
+        assert_eq!(o.out_if.as_deref(), Some("eth0"));
+        assert_eq!(o.via_ifs, ["tun0"]);
         // -n takes only an attached interface: "-n eth0" means the app is eth0
         assert_eq!(parse_ok(&["-n", "eth0"]).cmd, ["eth0"]);
     }
