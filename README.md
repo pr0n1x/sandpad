@@ -95,7 +95,7 @@ on `PATH`. Nothing else needs them.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]] [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
 
@@ -174,6 +174,36 @@ sandpad [-b NAME|DIR] --reset-system
   Requires the `passt` package. TCP/UDP (curl, browsers) work out
   of the box; `ping` replies additionally need unprivileged ping sockets
   enabled on the host — see the ICMP note in Notes below.
+
+  The optional IFACE (must be attached: `-nenp39s0` or `--net=enp39s0`)
+  mirrors that interface inside the sandbox (pasta `-i`) and pins pasta's
+  host sockets to it (`--outbound-if4`, via `SO_BINDTODEVICE`). Bound sockets
+  bypass policy routing, so sandbox traffic goes straight out of IFACE even
+  when a WireGuard tunnel with `AllowedIPs 0.0.0.0/0` owns the host's default
+  route — the sandbox gets the physical uplink while the host stays on the
+  VPN. DNS is then forwarded to IFACE's own upstream servers (those
+  `resolvectl dns IFACE` lists), since pinned sockets can't reach the host's
+  loopback resolver.
+
+  `-nIFACE` can be repeated: the first interface stays the pinned one and
+  owns the default route, every further one adds only its own routes.
+  `-nenp39s0 -ntun0` leaves through the physical uplink while the subnets a
+  VPN routes through `tun0` stay reachable — the host's routing, minus the
+  tunnel that owns its default route. Each further interface gets a pasta of
+  its own, which mirrors the interface with the routes the host's main table
+  has through it; its default route is removed inside. That pasta is not
+  pinned: its traffic follows the host's routing, which for those routes
+  leads through the interface anyway. Being unpinned it can reach the host's
+  resolver, so with a further interface DNS goes to systemd-resolved through
+  the first of them, split DNS included (a VPN's domains are answered by its
+  servers); the resolver's own upstream queries follow host routing, so
+  lookups of public names still leave through the host's default route.
+  Search domains are not carried over. Port forwarding (`-l`, and the host's
+  `127.0.0.1` seen from inside) stays with the first interface's pasta.
+  Order matters, and so do the interfaces at launch: a missing one fails the
+  run, and routes are copied once — after a VPN reconnects with different
+  routes the sandbox has to be restarted. A bare `-n` next to `-nIFACE`
+  changes nothing.
 - `-6`, `--ipv6` — with `-n`, also enable IPv6 in the sandbox network; the
   default is IPv4-only (pasta `-4`). On hosts with IPv6 disabled, pasta then
   prints `No routable interface for IPv6` and falls back to IPv4.
@@ -201,14 +231,6 @@ sandpad [-b NAME|DIR] --reset-system
   cookie) through, for X11-only apps such as Qt builds without the Wayland
   plugin. Weakens isolation: X11 clients can snoop each other's windows and
   input.
-  The optional IFACE (must be attached: `-nenp39s0` or `--net=enp39s0`)
-  mirrors that interface inside the sandbox (pasta `-i`) and pins pasta's
-  host sockets to it (`--outbound-if4`, via `SO_BINDTODEVICE`). Bound sockets
-  bypass policy routing, so sandbox traffic goes straight out of IFACE even
-  when a WireGuard tunnel with `AllowedIPs 0.0.0.0/0` owns the host's default
-  route — the sandbox gets the physical uplink while the host stays on the
-  VPN. Caveat: DNS is forwarded to the host resolver (systemd-resolved),
-  whose own upstream queries still follow host routing.
 - `-p LIST`, `--permissions LIST` — grant the app extra access to host
   resources that are withheld by default; comma-separated, repeatable
   (`-p camera` or `-p camera,foo`). Unknown names are rejected. Known
