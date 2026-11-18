@@ -632,6 +632,41 @@ impl Draft {
         }
     }
 
+    /// The icon to draw before the launcher is written: base icon, badge,
+    /// the name it is installed under. `None` when an existing icon is used.
+    pub fn badge_request(&self, cx: &App) -> Result<Option<(String, icon::Badge, String)>, String> {
+        if self.icon_mode != IconMode::Badge {
+            return Ok(None);
+        }
+        let base = value(&self.badge_base, cx);
+        let out = value(&self.badge_out, cx);
+        if icon::find(&base).is_none() {
+            return Err(format!("the icon to badge isn't found: '{base}'"));
+        }
+        if !crate::desktop::valid_id(&out) {
+            return Err(format!("'{out}' can't be the badged icon's name"));
+        }
+        let badge = if self.badge_kind == 0 {
+            let mark = value(&self.badge_mark, cx);
+            icon::Badge::Mark(if mark.is_empty() { "#".into() } else { mark })
+        } else {
+            let row = self
+                .badge_flag
+                .read(cx)
+                .selected_index(cx)
+                .map(|ix| ix.row)
+                .unwrap_or(0);
+            match icon::BUILTIN_FLAGS.get(row) {
+                Some((id, _)) => icon::Badge::Flag(id.to_string()),
+                None => return Err(
+                    "a flag of your own can't be picked here yet; use a built-in flag or a mark"
+                        .into(),
+                ),
+            }
+        };
+        Ok(Some((base, badge, out)))
+    }
+
     /// The whole desktop file, as it would be written.
     pub fn desktop_file(&self, cx: &App) -> DesktopFile {
         let mut file = self.template.clone();
@@ -680,6 +715,13 @@ impl Draft {
         {
             let main = file.group_mut(MAIN);
             main.set("Type", "Application");
+            // a new launcher starts from the program's own entry, whose
+            // translated names would show instead of the one given here
+            if self.existing.is_none() {
+                main.lines.retain(|l| {
+                    !matches!(l, crate::desktop::Line::Entry { key, locale: Some(_), .. } if key == "Name")
+                });
+            }
             main.set("Name", value(&self.name, cx));
             if comment.is_empty() {
                 main.remove("Comment");

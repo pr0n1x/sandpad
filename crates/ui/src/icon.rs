@@ -1,8 +1,9 @@
-//! Icon lookup for the previews. The sandpad-icon port (badging an app icon
-//! and installing it into the user's hicolor theme) lands here after the
-//! layout review.
+//! Icon lookup for the previews, and badging: an app icon with a mark or a
+//! flag in its corner, installed into the user's hicolor theme. The drawing
+//! is sandpad-icon.sh's, run from here.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::desktop::home;
 
@@ -71,4 +72,62 @@ pub fn preview(icon: &str) -> Option<PathBuf> {
     Some(found)
 }
 
+/// What goes into the corner of a badged icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Badge {
+    /// a character or two
+    Mark(String),
+    /// a built-in flag's id, or a PNG/SVG path
+    Flag(String),
+}
+
+/// sandpad-icon.sh's arguments for badging `base` and installing it as `out`.
+fn badge_args(base: &str, badge: &Badge, out: &str) -> Vec<String> {
+    let (flag, what) = match badge {
+        Badge::Mark(m) => ("-m", m),
+        Badge::Flag(f) => ("-f", f),
+    };
+    ["-o", out, flag, what, "--", base]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Badge icon `base` (a name or a path) and install the result as `out`.
+pub fn badge(base: &str, badge: &Badge, out: &str) -> Result<(), String> {
+    let run = |tool: &str| {
+        Command::new(tool)
+            .args(badge_args(base, badge, out))
+            .output()
+    };
+    let output = run("sandpad-icon.sh")
+        .or_else(|_| run("sandpad-icon"))
+        .map_err(|e| format!("sandpad-icon.sh, which draws the badge, can't be run: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "badging the icon failed: {}",
+        said.lines().last().unwrap_or("no message").trim()
+    ))
+}
+
 pub const BUILTIN_FLAGS: [(&str, &str); 2] = [("ru", "Russian tricolour"), ("su", "Soviet")];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_arguments() {
+        assert_eq!(
+            badge_args("firefox", &Badge::Mark("#".into()), "firefox-runet"),
+            ["-o", "firefox-runet", "-m", "#", "--", "firefox"]
+        );
+        assert_eq!(
+            badge_args("/a/b.png", &Badge::Flag("ru".into()), "x"),
+            ["-o", "x", "-f", "ru", "--", "/a/b.png"]
+        );
+    }
+}

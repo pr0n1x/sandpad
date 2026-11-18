@@ -285,6 +285,64 @@ pub fn application_dirs() -> Vec<PathBuf> {
     dirs.into_iter().filter(|d| d.is_dir()).collect()
 }
 
+/// A desktop file id this app writes: a plain file name, nothing a path
+/// or a shell would read into.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with(['.', '-'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+}
+
+/// Where launcher `id` goes in `dir`, unless another file is there: only
+/// the launcher being edited (`replacing`) may be written over.
+pub fn target_for(dir: &Path, id: &str, replacing: Option<&Path>) -> Result<PathBuf, String> {
+    if !valid_id(id) {
+        return Err(format!(
+            "'{id}' can't be a file name: use letters, digits, '.', '-', '_' and '+'"
+        ));
+    }
+    let target = dir.join(format!("{id}.desktop"));
+    if target.exists() && replacing != Some(target.as_path()) {
+        return Err(format!(
+            "{} already exists; pick another file name",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// Write launcher `id` into `dir`, whole or not at all (a temporary file
+/// renamed into place). A launcher saved under a new id moves: its old file
+/// (`replacing`) is removed once the new one is there.
+pub fn write_entry(
+    dir: &Path,
+    id: &str,
+    file: &DesktopFile,
+    replacing: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let target = target_for(dir, id, replacing)?;
+    let failed = |what: &str, e: std::io::Error| format!("{what}: {e}");
+    fs::create_dir_all(dir).map_err(|e| failed(&format!("creating {}", dir.display()), e))?;
+    let tmp = dir.join(format!(".{id}.desktop.tmp"));
+    fs::write(&tmp, file.to_text())
+        .and_then(|_| fs::rename(&tmp, &target))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            failed(&format!("writing {}", target.display()), e)
+        })?;
+    if let Some(old) = replacing.filter(|old| *old != target) {
+        fs::remove_file(old).map_err(|e| {
+            failed(
+                &format!("saved, but the old {} is still there", old.display()),
+                e,
+            )
+        })?;
+    }
+    Ok(target)
+}
+
 fn desktop_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .map(|rd| {
@@ -347,6 +405,52 @@ mod tests {
         assert_eq!(f.actions().len(), 1);
         assert_eq!(f.actions()[0].0, "new-window");
         assert!(f.uses_sandpad());
+    }
+
+    #[test]
+    fn ids_are_plain_file_names() {
+        for ok in ["firefox-runet", "org.kde.kate_box", "a+b", "X1"] {
+            assert!(valid_id(ok), "{ok}");
+        }
+        for bad in ["", ".hidden", "-opt", "a/b", "a b", "a;b", "ярлык", "../x"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn entries_are_written_moved_and_never_written_over() {
+        let dir = home()
+            .join("tmp/sandpad-tests")
+            .join(format!("ui-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let apps = dir.join("applications"); // created on the first save
+        let file = DesktopFile::parse(SAMPLE);
+        // a new launcher
+        let a = write_entry(&apps, "a", &file, None).unwrap();
+        assert_eq!(a, apps.join("a.desktop"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), SAMPLE);
+        // another new one may not take its name; saving itself again may
+        let e = write_entry(&apps, "a", &file, None).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        let mut edited = file.clone();
+        edited.group_mut(MAIN).set("Name", "Edited");
+        write_entry(&apps, "a", &edited, Some(&a)).unwrap();
+        assert!(fs::read_to_string(&a).unwrap().contains("Name=Edited\n"));
+        // saved under a new id it moves, but not onto another launcher
+        let b = write_entry(&apps, "b", &edited, Some(&a)).unwrap();
+        assert!(b.is_file() && !a.exists());
+        write_entry(&apps, "c", &file, None).unwrap();
+        assert!(write_entry(&apps, "c", &edited, Some(&b)).is_err());
+        assert!(b.is_file());
+        assert!(write_entry(&apps, "no/slash", &file, None).is_err());
+        // nothing but the launchers is left behind
+        let mut left: Vec<String> = fs::read_dir(&apps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b.desktop", "c.desktop"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

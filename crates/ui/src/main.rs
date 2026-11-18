@@ -267,18 +267,57 @@ impl SandpadUi {
         }
     }
 
-    // The actions behind the footer buttons. Writing, deleting and running
-    // come after the layout review; for now they say what they would do.
+    // The actions behind the footer buttons. Deleting and running come
+    // later; for now they say what they would do.
 
+    /// Write the draft as a desktop entry: check it, draw its badged icon,
+    /// write the file, then show the saved launcher.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = &self.draft {
-            let path = d.target_path(cx);
-            window.push_notification(
-                Notification::info(format!("Would write {}", path.display()))
-                    .title("Not implemented yet"),
+        let Some(d) = &self.draft else { return };
+        let creating = d.existing.is_none();
+        match Self::write_draft(d, cx) {
+            Ok(path) => {
+                // menus that cache MIME handlers; the desktop sees the file itself
+                let _ = std::process::Command::new("update-desktop-database")
+                    .arg(desktop::user_applications_dir())
+                    .status();
+                self.entries = desktop::sandboxed_entries();
+                match self.entries.iter().position(|e| e.path == path) {
+                    Some(ix) => self.select(ix, window, cx),
+                    None => cx.notify(),
+                }
+                window.push_notification(
+                    Notification::success(path.display().to_string()).title(if creating {
+                        "Launcher created"
+                    } else {
+                        "Launcher saved"
+                    }),
+                    cx,
+                );
+            }
+            Err(why) => window.push_notification(
+                Notification::error(why).title(if creating { "Not created" } else { "Not saved" }),
                 cx,
-            );
+            ),
         }
+    }
+
+    fn write_draft(d: &Draft, cx: &App) -> Result<std::path::PathBuf, String> {
+        let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
+        if text(&d.name).is_empty() {
+            return Err("the launcher needs a name".into());
+        }
+        if text(&d.program).is_empty() {
+            return Err("the launcher needs a command to run".into());
+        }
+        let dir = desktop::user_applications_dir();
+        let id = text(&d.id);
+        // before anything is drawn or written: is the file name free?
+        desktop::target_for(&dir, &id, d.existing.as_deref())?;
+        if let Some((base, badge, out)) = d.badge_request(cx)? {
+            icon::badge(&base, &badge, &out)?;
+        }
+        desktop::write_entry(&dir, &id, &d.desktop_file(cx), d.existing.as_deref())
     }
 
     pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
