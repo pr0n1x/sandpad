@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- an app window inside a dashed fence, with sandpad-icon's "#" badge -->
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="#1f2430"/>
+  <rect x="10" y="10" width="44" height="44" rx="7" fill="none" stroke="#22c7e6"
+        stroke-width="3" stroke-dasharray="6 4.2" stroke-linecap="round"/>
+  <rect x="18" y="20" width="28" height="22" rx="3" fill="#e8ecf2"/>
+  <rect x="18" y="20" width="28" height="6" rx="3" fill="#9aa5b8"/>
+  <circle cx="46" cy="46" r="11" fill="#22c7e6" stroke="#1f2430" stroke-width="3"/>
+  <path d="M43.5 40.5l-1.5 11M49.5 40.5l-1.5 11M40.6 44h11M40 48h11" stroke="#1f2430"
+        stroke-width="2" stroke-linecap="round" fill="none"/>
+</svg>

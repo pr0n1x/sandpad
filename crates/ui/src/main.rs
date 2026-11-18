@@ -146,6 +146,8 @@ fn main() {
                     title: Some("sandpad".into()),
                     ..Default::default()
                 }),
+                // what the task bar matches with sandpad-ui.desktop
+                app_id: Some("sandpad-ui".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Sandpad
+GenericName=Sandboxed Launchers
+GenericName[ru]=Запуск программ в песочнице
+Comment=Create and edit launchers that run programs in a sandpad sandbox
+Comment[ru]=Создание и правка ярлыков, запускающих программы в песочнице sandpad
+Exec=sandpad-ui
+Icon=sandpad-ui
+Terminal=false
+StartupNotify=true
+StartupWMClass=sandpad-ui
+Categories=System;Security;
+Keywords=sandbox;bubblewrap;bwrap;launcher;isolation;
+Actions=new;
+
+[Desktop Action new]
+Name=New Sandboxed Launcher
+Name[ru]=Новый ярлык в песочнице
+Exec=sandpad-ui --new
