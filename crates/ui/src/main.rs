@@ -8,6 +8,7 @@ mod editor;
 mod exec;
 mod icon;
 mod rules;
+mod run;
 mod theme;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -267,8 +268,8 @@ impl SandpadUi {
         }
     }
 
-    // The actions behind the footer buttons. Deleting and running come
-    // later; for now they say what they would do.
+    // The actions behind the footer buttons. Deleting comes later; for now
+    // it says what it would do.
 
     /// Write the draft as a desktop entry: check it, draw its badged icon,
     /// write the file, then show the saved launcher.
@@ -330,14 +331,54 @@ impl SandpadUi {
         }
     }
 
+    /// Run the launcher as the form shows it, saved or not. A command that
+    /// fails says so when it ends, with its last words.
     pub fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = &self.draft {
-            let exec = d.launch(&[], cx).to_exec();
+        let Some(d) = &self.draft else { return };
+        let name = d.name.read(cx).value().trim().to_string();
+        let name = if name.is_empty() {
+            "The launcher".to_string()
+        } else {
+            name
+        };
+        if d.program.read(cx).value().trim().is_empty() {
             window.push_notification(
-                Notification::info(format!("Would run: {exec}")).title("Not implemented yet"),
+                Notification::error("the launcher needs a command to run").title("Not launched"),
                 cx,
             );
+            return;
         }
+        let exec = d.launch(&[], cx).to_exec();
+        let mut started = match run::start(&exec) {
+            Ok(started) => started,
+            Err(why) => {
+                window.push_notification(Notification::error(why).title("Not launched"), cx);
+                return;
+            }
+        };
+        window.push_notification(
+            Notification::info(exec::join(&exec::command(&exec))).title(format!("{name}: started")),
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let end = loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                if let Some(end) = started.poll() {
+                    break end;
+                }
+            };
+            if let Err(why) = end {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    window.push_notification(
+                        Notification::error(why).title(format!("{name}: failed")),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {

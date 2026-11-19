@@ -505,6 +505,16 @@ impl Launch {
     }
 }
 
+/// The command an `Exec` line runs when nothing is opened with it: its
+/// arguments without the field codes, `%%` read as a percent sign.
+pub fn command(exec: &str) -> Vec<String> {
+    split(exec)
+        .into_iter()
+        .filter(|a| !is_field_code(a))
+        .map(|a| a.replace("%%", "%"))
+        .collect()
+}
+
 pub fn is_field_code(arg: &str) -> bool {
     arg.len() == 2 && arg.starts_with('%') && !arg.starts_with("%%")
 }
@@ -523,6 +533,15 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn command_drops_field_codes() {
+        assert_eq!(
+            command("env A=1 sandpad -b \"my box\" app --zoom=50%% %U"),
+            ["env", "A=1", "sandpad", "-b", "my box", "app", "--zoom=50%"]
+        );
+        assert!(command("%f").is_empty());
     }
 
     #[test]
