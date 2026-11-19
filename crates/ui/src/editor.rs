@@ -19,7 +19,8 @@ use gpui_kit::*;
 
 use crate::desktop::{DesktopFile, Entry, MAIN};
 use crate::exec::{
-    self, listen_mode, listen_specs, Bind, BindKind, BoxChoice, Launch, SandpadOpts, FIELD_CODES,
+    self, listen_mode, listen_specs, Bind, BindKind, BoxChoice, Joining, Launch, SandpadOpts,
+    FIELD_CODES,
 };
 use crate::icon;
 use crate::rules::{self, Family};
@@ -140,7 +141,7 @@ pub struct Draft {
     /// further -nIFACE: interfaces whose own routes are reachable as well
     pub via: Vec<Choice>,
     pub ipv6: bool,
-    pub linger: bool,
+    pub daemon: bool,
     /// -l: 0 auto, 1 none, 2 the ports listed in `listen_ports`
     pub listen_mode: usize,
     /// -l port specs, separated by spaces
@@ -150,7 +151,8 @@ pub struct Draft {
     pub usb: bool,
     pub askroot: bool,
     pub root: bool,
-    pub interactive: bool,
+    pub snap: bool,
+    pub joining: Joining,
     pub separate: bool,
     pub zygote: Entity<InputState>,
     pub binds: Vec<BindRow>,
@@ -357,13 +359,14 @@ impl Draft {
             ipv6: false,
             listen_mode: 0,
             listen_ports: input(window, cx, "8080 8000-8010 8443:443 5353/udp", ""),
-            linger: false,
+            daemon: false,
             x11: false,
             camera: false,
             usb: false,
             askroot: false,
             root: false,
-            interactive: false,
+            snap: false,
+            joining: Joining::Attached,
             separate: false,
             zygote: input(window, cx, "sandbox id", ""),
             binds: Vec::new(),
@@ -395,7 +398,7 @@ impl Draft {
     }
 
     fn apply_opts(&mut self, o: &SandpadOpts, window: &mut Window, cx: &mut Context<SandpadUi>) {
-        self.interactive = o.interactive;
+        self.joining = o.joining;
         self.separate = o.separate;
         self.set_text(
             &self.zygote.clone(),
@@ -409,7 +412,6 @@ impl Draft {
                 self.box_mode = 1;
                 self.set_text(&self.box_name.clone(), n, window, cx);
             }
-            BoxChoice::PerApp => self.box_mode = 2,
         }
         self.net = o.net;
         let saved: Vec<&str> = o.out_if.iter().map(String::as_str).collect();
@@ -429,12 +431,13 @@ impl Draft {
         let (mode, ports) = listen_mode(&o.listen);
         self.listen_mode = mode;
         self.set_text(&self.listen_ports.clone(), &ports.join(" "), window, cx);
-        self.linger = o.linger;
+        self.daemon = o.daemon;
         self.x11 = o.x11;
         self.camera = o.camera;
         self.usb = o.usb;
         self.askroot = o.askroot;
         self.root = o.root;
+        self.snap = o.snap;
         self.binds = o
             .binds
             .iter()
@@ -516,13 +519,12 @@ impl Draft {
             .and_then(|_| chosen(&self.iface, cx))
             .map(|s| s.to_string());
         SandpadOpts {
-            interactive: self.interactive,
+            joining: self.joining,
             separate: self.separate,
             zygote: (!zygote.is_empty()).then_some(zygote),
-            linger: self.linger,
+            daemon: self.daemon,
             box_: match self.box_mode {
                 1 if !box_name.is_empty() => BoxChoice::Named(box_name),
-                2 => BoxChoice::PerApp,
                 _ => BoxChoice::Default,
             },
             binds: self
@@ -565,6 +567,7 @@ impl Draft {
             usb: self.usb,
             askroot: self.askroot,
             root: self.root,
+            snap: self.snap,
         }
     }
 
@@ -572,7 +575,6 @@ impl Draft {
     pub fn box_label(&self, cx: &App) -> String {
         match self.box_mode {
             1 => value(&self.box_name, cx),
-            2 => "app".into(),
             _ => String::new(),
         }
     }
@@ -1104,8 +1106,7 @@ impl Draft {
                                     cx.notify();
                                 }))
                                 .child(Radio::new("box-default").label("shared default"))
-                                .child(Radio::new("box-named").label("named  -b"))
-                                .child(Radio::new("box-app").label("per app  -a")),
+                                .child(Radio::new("box-named").label("named  -b")),
                         )
                         .when(self.box_mode == 1, |el| {
                             el.child(div().flex_1().child(Input::new(&self.box_name)))
@@ -1215,6 +1216,16 @@ impl Draft {
                     )),
                 ))
                 .child(row(
+                    "Snap",
+                    h_flex().items_center().gap_4().child(check(
+                        "snap",
+                        "a sandbox for snap programs  --snap",
+                        self.snap,
+                        cx,
+                        |d, v| d.snap = v,
+                    )),
+                ))
+                .child(row(
                     "Session",
                     h_flex()
                         .items_center()
@@ -1229,18 +1240,37 @@ impl Draft {
                         .child(check(
                             "interactive",
                             "interactive  -i",
-                            self.interactive,
+                            self.joining == Joining::Interactive,
                             cx,
-                            |d, v| d.interactive = v,
+                            |d, v| {
+                                d.joining = if v {
+                                    Joining::Interactive
+                                } else {
+                                    Joining::Attached
+                                }
+                            },
                         ))
                         .child(hint("zygote  -z", cx))
                         .child(div().w(px(160.)).child(Input::new(&self.zygote)))
                         .child(check(
-                            "linger",
-                            "outlive the first app  -Z",
-                            self.linger,
+                            "daemon",
+                            "keep until the last command  -Z",
+                            self.daemon,
                             cx,
-                            |d, v| d.linger = v,
+                            |d, v| d.daemon = v,
+                        ))
+                        .child(check(
+                            "detach",
+                            "start and return  -d",
+                            self.joining == Joining::Detached,
+                            cx,
+                            |d, v| {
+                                d.joining = if v {
+                                    Joining::Detached
+                                } else {
+                                    Joining::Attached
+                                }
+                            },
                         )),
                 ))
                 .child(row(

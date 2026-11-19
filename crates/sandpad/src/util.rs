@@ -211,6 +211,39 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| die(1, "HOME is not set")))
 }
 
+/// Name this process, a forked helper, for what it does: a fork is listed
+/// under its parent's name and command line, as one more `sandpad` with
+/// the same options. Both are replaced — the name, and with `line` the
+/// command line where the kernel shows it from: the argument strings on
+/// the stack, which nothing in a helper reads again. A `line` longer than
+/// those is cut short.
+pub fn name_process(name: &std::ffi::CStr, line: &str) {
+    // SAFETY: a NUL-terminated name
+    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+    // fields 48 and 49 of /proc/self/stat, counted after the command name
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
+        return;
+    };
+    let mut fields = stat[stat.rfind(')').map_or(0, |i| i + 1)..].split_whitespace();
+    let (Some(start), Some(end)) = (
+        fields.nth(45).and_then(|s| s.parse::<usize>().ok()),
+        fields.next().and_then(|s| s.parse::<usize>().ok()),
+    ) else {
+        return;
+    };
+    if start == 0 || end <= start + 1 {
+        return;
+    }
+    let bytes = &line.as_bytes()[..line.len().min(end - start - 1)];
+    // SAFETY: the process's own argument strings, writable and longer
+    // than what is written; zeroed past it so nothing of the old line shows
+    unsafe {
+        let args = std::slice::from_raw_parts_mut(start as *mut u8, end - start);
+        args.fill(0);
+        args[..bytes.len()].copy_from_slice(bytes);
+    }
+}
+
 /// `bytes` as a file for bwrap to bind at `dest` with mode `perms`, from
 /// memory: the arguments, and the memfd they name. bwrap reads it to EOF
 /// at start (`--ro-bind-data`), so the descriptor must stay open, and

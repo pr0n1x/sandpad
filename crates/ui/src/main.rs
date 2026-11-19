@@ -506,7 +506,6 @@ impl SandpadUi {
                 let box_name = match &l.opts.box_ {
                     BoxChoice::Default => "default".to_string(),
                     BoxChoice::Named(n) => n.clone(),
-                    BoxChoice::PerApp => "per-app".to_string(),
                 };
                 let program = l
                     .program

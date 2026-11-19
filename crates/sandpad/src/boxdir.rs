@@ -47,22 +47,12 @@ impl BoxDir {
 }
 
 /// -b: a bare NAME is a box under ~/sandpad, anything with a slash is a
-/// directory; -a: per-app box named after the binary's path with dashes for
-/// slashes (/usr/bin/foo -> usr-bin-foo); default: the shared box
-/// ~/sandpad/default.
-pub fn resolve(opt: Option<&str>, app_box: bool, app: Option<&Path>, home: &Path) -> BoxDir {
+/// directory; default: the shared box ~/sandpad/default.
+pub fn resolve(opt: Option<&str>, home: &Path) -> BoxDir {
     let boxes = home.join("sandpad");
     let path = match opt {
         Some(s) if s.contains('/') => realpath_m(Path::new(s)),
         Some(name) => boxes.join(name),
-        None if app_box => {
-            let app = app.unwrap_or_else(|| die(2, "-a needs an app to name the box after"));
-            let slug = app
-                .to_string_lossy()
-                .trim_start_matches('/')
-                .replace('/', "-");
-            boxes.join(slug)
-        }
         None => boxes.join("default"),
     };
     let rel_home = home.strip_prefix("/").unwrap_or(home);
@@ -571,23 +561,15 @@ mod tests {
         let d = scratch("box-naming");
         let home = d.join("home/user");
         let sb = home.join("sandpad");
-        assert_eq!(resolve(None, false, None, &home).path, sb.join("default"));
-        assert_eq!(
-            resolve(Some("mybox"), false, None, &home).path,
-            sb.join("mybox")
-        );
+        assert_eq!(resolve(None, &home).path, sb.join("default"));
+        assert_eq!(resolve(Some("mybox"), &home).path, sb.join("mybox"));
         let explicit = d.join("elsewhere/box");
         assert_eq!(
-            resolve(Some(explicit.to_str().unwrap()), false, None, &home).path,
+            resolve(Some(explicit.to_str().unwrap()), &home).path,
             explicit
         );
-        let app = Path::new("/usr/bin/foo");
-        assert_eq!(
-            resolve(None, true, Some(app), &home).path,
-            sb.join("usr-bin-foo")
-        );
-        // -b wins over -a; the sandbox home is <box>$HOME and gets created
-        let b = resolve(Some("named"), true, Some(app), &home);
+        // the sandbox home is <box>$HOME and gets created
+        let b = resolve(Some("named"), &home);
         assert_eq!(b.path, sb.join("named"));
         assert_eq!(
             b.home,
@@ -603,8 +585,6 @@ mod tests {
         let d = scratch("box-reset");
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
-            false,
-            None,
             Path::new("/home/user"),
         );
         assert!(!has_layer(&b));
@@ -649,8 +629,6 @@ mod tests {
         let d = scratch("box-oldshim");
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
-            false,
-            None,
             Path::new("/home/user"),
         );
         fs::create_dir_all(b.path.join(".work")).unwrap();
@@ -670,8 +648,6 @@ mod tests {
         let d = scratch("box-mark");
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
-            false,
-            None,
             Path::new("/home/user"),
         );
         fs::create_dir_all(b.path.join("usr/bin")).unwrap();

@@ -5,10 +5,10 @@
 //!
 //! Which sandbox is "the same": one started with the same box and the same
 //! options that shape it (binds, network, X11, permissions, --root), hashed
-//! into a key. What the sandbox has because of its app — /snap for a snap,
-//! an app outside every bind bound by itself — is recorded with it instead,
-//! and a command joins if the sandbox has what it needs: a shell can join a
-//! snap's sandbox, a snap can't join a shell's. A starting sandbox registers
+//! into a key. What the sandbox has because of its app — an app outside
+//! every bind bound by itself — is recorded with it instead, and a command
+//! joins if the sandbox has what it needs: a shell can join such an app's
+//! sandbox, the app can't join a shell's. A starting sandbox registers
 //! its own pid in `$XDG_RUNTIME_DIR/sandpad/<key>-<what it has>`; the
 //! process either becomes bwrap or stays its parent, so a later run finds
 //! bwrap by descending from that pid, bwrap's init inside the sandbox below
@@ -33,7 +33,21 @@
 //! session, working directory and environment bwrap would have given it.
 //! One difference remains: bwrap's children run under Ubuntu's bwrap
 //! AppArmor profile, a joined command doesn't.
+//!
+//! A sandbox normally is its first app's and ends with it, the joined
+//! commands killed. With -Z/--daemon it is nobody's: the first run forks a
+//! daemon that starts the sandbox around a keeper doing nothing (keeper.c),
+//! and then joins it like every later run, so each run ends with its own
+//! command and returns its status. The daemon counts the runs by a lock
+//! file next to the registry entry, `<entry>.users`: every run holds a
+//! shared lock on it from before it joins until it has exited, however it
+//! exits; the daemon waits for the exclusive one, which it gets when the
+//! last run is gone, and then stops the sandbox. It keeps the lock while
+//! it takes things down, so a run arriving meanwhile can tell, waits for
+//! the daemon to go and starts a sandbox anew. What the daemon and its
+//! helpers print goes to `<entry>.log`.
 
+use crate::cli::Joining;
 use crate::util::{die, warn};
 use std::ffi::OsString;
 use std::fs;
@@ -44,25 +58,105 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Compiled by build.rs from zygote.c: --linger's keeper, which runs the
-/// app and keeps the sandbox for as long as joined commands are in it.
-static ZYGOTE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zygote"));
+/// Compiled by build.rs from keeper.c: --daemon's keeper, which a daemon's
+/// sandbox runs in place of an app.
+static KEEPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keeper"));
 
 /// The keeper's name under the sandbox's runtime dir.
-pub const ZYGOTE_NAME: &str = "sandpad-zygote";
+pub const KEEPER_NAME: &str = "sandpad-keeper";
+
+/// Compiled by build.rs from detach.c: --detach's minder, which stands in
+/// the sandbox for the run that has returned.
+static DETACH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detach"));
+
+/// The minder's name as a process.
+const DETACH_NAME: &str = "sandpad-detach";
 
 /// The keeper, handed to bwrap from memory and bound inside under the
-/// runtime dir; its path inside, to go right in front of the app.
-pub fn zygote_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, PathBuf) {
-    let inside = runtime.join(ZYGOTE_NAME);
-    let (fd, args) = crate::util::memfd_bind_args(ZYGOTE_NAME, ZYGOTE, "0755", &inside);
+/// runtime dir; its path inside, to run there as the app.
+pub fn keeper_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, PathBuf) {
+    let inside = runtime.join(KEEPER_NAME);
+    let (fd, args) = crate::util::memfd_bind_args(KEEPER_NAME, KEEPER, "0755", &inside);
     (fd, args, inside)
 }
 
-/// The running sandbox: its app, whose namespaces are the ones to join.
-/// (With --linger that process is the keeper; the namespaces are the same.)
+/// The running sandbox: its app, whose namespaces are the ones to join
+/// (with --daemon that process is the keeper), and this run's share of a
+/// --daemon sandbox, held for as long as this process lives.
 pub struct Target {
     pub app: i32,
+    share: Option<fs::File>,
+}
+
+/// A --daemon sandbox's lock file (see above), of the registry entry `entry`.
+fn users_file(entry: &Path) -> PathBuf {
+    let mut name = entry.as_os_str().to_owned();
+    name.push(".users");
+    PathBuf::from(name)
+}
+
+/// `flock()` that is not given up on a signal.
+fn flock(file: &fs::File, how: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: a valid descriptor
+        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// A share of the sandbox behind `entry`, if it is a --daemon one: `None`
+/// in `Ok` when it isn't, `Err` when its daemon is already taking it down.
+fn share(entry: &Path) -> Result<Option<fs::File>, ()> {
+    let Ok(file) = fs::File::open(users_file(entry)) else {
+        return Ok(None);
+    };
+    match flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
+        Ok(()) => Ok(Some(file)),
+        Err(_) => Err(()),
+    }
+}
+
+/// A --daemon sandbox about to be started: the first run's share of it,
+/// taken before the daemon exists, and where the daemon's output goes.
+pub struct Daemon {
+    users: PathBuf,
+    _share: fs::File,
+    pub log: PathBuf,
+}
+
+impl Daemon {
+    /// In the daemon: its own handle on the lock file, to wait for the
+    /// runs with. The share inherited from the first run is that run's
+    /// and is let go here.
+    pub fn into_watcher(self) -> Watcher {
+        let file = fs::File::open(&self.users)
+            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", self.users.display())));
+        Watcher { file }
+    }
+}
+
+/// The daemon's end of a --daemon sandbox's lock file.
+pub struct Watcher {
+    file: fs::File,
+}
+
+impl Watcher {
+    /// Stop the sandbox, bwrap `pid`, once no run is left in it. The lock
+    /// that says so is kept until this process is gone.
+    pub fn watch(self, pid: i32) {
+        std::thread::spawn(move || {
+            if flock(&self.file, libc::LOCK_EX).is_ok() {
+                // SAFETY: our own child's pid
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            std::mem::forget(self.file);
+        });
+    }
 }
 
 /// An environment change bwrap was told to make (`--setenv`/`--unsetenv`).
@@ -87,13 +181,12 @@ pub fn key(parts: &[String]) -> String {
 /// an app bound in by itself.
 #[derive(Default, PartialEq)]
 pub struct Provides {
-    pub snap: bool,
     pub app: Option<PathBuf>,
 }
 
 impl Provides {
     fn covers(&self, needs: &Provides) -> bool {
-        (self.snap || !needs.snap) && (needs.app.is_none() || needs.app == self.app)
+        needs.app.is_none() || needs.app == self.app
     }
 }
 
@@ -153,7 +246,9 @@ impl Registry {
         let prefix = format!("{}-", self.key);
         let mut out = Vec::new();
         for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            if !e.file_name().to_string_lossy().starts_with(&prefix) {
+            // "<key>-<what it has>"; not that entry's ".users" or ".log"
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) || name.contains('.') {
                 continue;
             }
             let parse = |s: String| {
@@ -166,13 +261,12 @@ impl Registry {
                 let mut it = head.split_whitespace();
                 let pid = it.next()?.parse::<i32>().ok()?;
                 let start = it.next()?.parse::<u64>().ok()?;
-                let snap = it.next()? == "snap=1";
                 let app = it
                     .next()?
                     .strip_prefix("app=")
                     .filter(|a| !a.is_empty())
                     .map(PathBuf::from);
-                Some((pid, start, Provides { snap, app }, shape))
+                Some((pid, start, Provides { app }, shape))
             };
             if let Some((pid, start, has, shape)) =
                 fs::read_to_string(e.path()).ok().and_then(parse)
@@ -186,7 +280,8 @@ impl Registry {
     /// A sandbox of this key that is up and has what the command `needs`:
     /// its process must be the one recorded (same start time; a stale entry
     /// is removed), and bwrap, its init and the app below it must exist.
-    /// One still starting is waited for, 5 s at most. With `nested`, the
+    /// One still starting, or a --daemon one going down, is waited for,
+    /// as long as `wait` at most. With `nested`, the
     /// app is expected in a user namespace of its own (the -n un-rooting)
     /// and is waited for until it is. With `named` (-z: the name and this
     /// run's shaping options), a running sandbox shaped by other options
@@ -196,8 +291,9 @@ impl Registry {
         nested: bool,
         needs: &Provides,
         named: Option<(&str, &[String])>,
+        wait: Duration,
     ) -> Option<Target> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + wait;
         loop {
             let mut starting = false;
             for (path, pid, start, has, shape) in self.entries() {
@@ -213,8 +309,12 @@ impl Registry {
                         die(1, mismatch(name, &shape, ours));
                     }
                 }
+                let Ok(share) = share(&path) else {
+                    starting = true; // going down: gone soon
+                    continue;
+                };
                 match target(pid, nested) {
-                    Some(t) => return Some(t),
+                    Some(app) => return Some(Target { app, share }),
                     None => starting = true,
                 }
             }
@@ -225,32 +325,54 @@ impl Registry {
         }
     }
 
-    /// Record this process as a sandbox of the key, with what it has and
-    /// the options that shape it.
-    pub fn register(&mut self, has: &Provides, shape: &[String]) {
-        let me = std::process::id() as i32;
-        let start = starttime(me).unwrap_or(0);
+    /// The entry of a sandbox of the key that has `has`.
+    fn entry(&self, has: &Provides) -> PathBuf {
         let app = has.app.as_deref().unwrap_or(Path::new("")).display();
-        let name = format!(
-            "{}-{}",
-            self.key,
-            key(&[format!("snap={}", has.snap), format!("app={app}")])
-        );
+        self.dir
+            .join(format!("{}-{}", self.key, key(&[format!("app={app}")])))
+    }
+
+    /// Record the process `pid` (this one, or the daemon just forked) as a
+    /// sandbox of the key, with what it has and the options that shape it.
+    pub fn register(&mut self, pid: i32, has: &Provides, shape: &[String]) {
+        let start = starttime(pid).unwrap_or(0);
+        let app = has.app.as_deref().unwrap_or(Path::new("")).display();
         let _ = fs::write(
-            self.dir.join(name),
-            format!(
-                "{me} {start} snap={} app={app}\n{}",
-                u8::from(has.snap),
-                shape.join("\0")
-            ),
+            self.entry(has),
+            format!("{pid} {start} app={app}\n{}", shape.join("\0")),
         );
+    }
+
+    /// A sandbox that is this run's alone to end: not a --daemon one,
+    /// whatever one with the same entry was before.
+    pub fn plain(&mut self, has: &Provides) {
+        let _ = fs::remove_file(users_file(&self.entry(has)));
+    }
+
+    /// Prepare a --daemon sandbox with `has`: its lock file with the
+    /// first run's share taken, and an empty log.
+    pub fn daemon(&mut self, has: &Provides) -> Daemon {
+        let entry = self.entry(has);
+        let users = users_file(&entry);
+        let file = fs::File::create(&users)
+            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", users.display())));
+        if let Err(e) = flock(&file, libc::LOCK_SH) {
+            die(1, format!("cannot lock {}: {e}", users.display()));
+        }
+        let mut log = entry.into_os_string();
+        log.push(".log");
+        Daemon {
+            users,
+            _share: file,
+            log: PathBuf::from(log),
+        }
     }
 }
 
 /// The app of the sandbox whose process is `pid`, once it is there: bwrap
 /// (that process itself, or its child), bwrap's init below it, the app
 /// below that.
-fn target(pid: i32, nested: bool) -> Option<Target> {
+fn target(pid: i32, nested: bool) -> Option<i32> {
     let is_bwrap = |p: &i32| comm(*p).as_deref() == Some("bwrap");
     let bwrap = if is_bwrap(&pid) {
         pid
@@ -259,7 +381,7 @@ fn target(pid: i32, nested: bool) -> Option<Target> {
     };
     let init = children(bwrap).into_iter().find(is_bwrap)?;
     let app = *children(init).first()?;
-    (!nested || userns(app) != userns(init)).then_some(Target { app })
+    (!nested || userns(app) != userns(init)).then_some(app)
 }
 
 fn comm(pid: i32) -> Option<String> {
@@ -283,15 +405,173 @@ fn userns(pid: i32) -> Option<PathBuf> {
 }
 
 /// The process's start time (clock ticks since boot), field 22 of
-/// /proc/PID/stat, counted after the parenthesized command name.
+/// /proc/PID/stat, counted after the parenthesized command name. None for
+/// one that has exited and only awaits its parent (a daemon's first run
+/// may live on long after it).
 fn starttime(pid: i32) -> Option<u64> {
     let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = &s[s.rfind(')')? + 1..];
-    after.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = s[s.rfind(')')? + 1..].split_whitespace();
+    if fields.next()? == "Z" {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// The command as bwrap would have started it: its arguments, the
+/// directory (`chdir`, else `cwd` if the sandbox has it, else /) and the
+/// environment edits.
+fn command(
+    app: &Path,
+    app_args: &[String],
+    env: &[EnvEdit],
+    chdir: Option<&Path>,
+    cwd: Option<PathBuf>,
+) -> Command {
+    let dir = match chdir {
+        Some(d) => d.to_path_buf(),
+        None => cwd
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+    let mut cmd = Command::new(app);
+    cmd.args(app_args).current_dir(&dir).env("PWD", &dir);
+    for e in env {
+        match e {
+            EnvEdit::Set(k, v) => cmd.env(k, v),
+            EnvEdit::Unset(k) => cmd.env_remove(k),
+        };
+    }
+    cmd
+}
+
+/// --detach: enter the sandbox, leave the command running there and
+/// return: 0 once it has started, 127 with the reason if it couldn't.
+///
+/// Between this process and the command is a minder (detach.c): started
+/// inside the sandbox from memory, in a session of its own, of no terminal
+/// and none of the caller's descriptors, it starts the command and waits
+/// for it (detach.c). The sandbox's init adopts it, and it is the minder
+/// that counts as the run: it holds the share of a --daemon sandbox this
+/// process took, for exactly as long as the command lives — not the
+/// command itself, whose children would inherit the share and keep the
+/// sandbox up after it.
+fn run_detached(
+    t: &Target,
+    app: &Path,
+    app_args: &[String],
+    env: &[EnvEdit],
+    chdir: Option<&Path>,
+    caps: &[String],
+) -> i32 {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::FromRawFd;
+    /// where detach.c expects them
+    const SAY: libc::c_int = 3;
+    const SHARE: libc::c_int = 4;
+    let cwd = std::env::current_dir().ok();
+    // the minder, to be run from memory: no sandbox has to have it
+    let name = std::ffi::CString::new(DETACH_NAME).unwrap_or_default();
+    // SAFETY: a fresh memfd, ours alone
+    let minder = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if minder < 0 {
+        die(1, format!("memfd_create: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: the descriptor just created
+    let mut minder = unsafe { fs::File::from_raw_fd(minder) };
+    minder
+        .write_all(DETACH)
+        .and_then(|_| minder.rewind())
+        .unwrap_or_else(|e| die(1, format!("writing the minder to memory: {e}")));
+    // how the minder says the command couldn't be started: closed without
+    // a word once it has
+    let (mut said, say) = io::pipe().unwrap_or_else(|e| die(1, format!("pipe: {e}")));
+    if let Err(e) = enter(t.app) {
+        die(1, format!("cannot join the running sandbox: {e}"));
+    }
+    // SAFETY: the child only sets up its own process state, then execs
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        die(1, format!("fork: {}", io::Error::last_os_error()));
+    }
+    if pid == 0 {
+        drop(said);
+        // once more, and the one in between gone: an orphan goes to the
+        // init of its parent's pid namespace, and this process is outside
+        // the sandbox's — only its children are in it
+        // SAFETY: as above
+        match unsafe { libc::fork() } {
+            0 => {}
+            // SAFETY: ending the forked child without running the parent's exit code
+            n => unsafe { libc::_exit(if n < 0 { 1 } else { 0 }) },
+        }
+        let mut say = fs::File::from(std::os::fd::OwnedFd::from(say));
+        let fail = |say: &mut fs::File, msg: String| -> ! {
+            let _ = say.write_all(msg.as_bytes());
+            // SAFETY: ending the forked child without running the parent's exit code
+            unsafe { libc::_exit(127) }
+        };
+        let null = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap_or_else(|e| fail(&mut say, format!("/dev/null: {e}")));
+        // the descriptors to their places: first out of the way of those
+        // places, whatever is there now going with the exec or right here
+        let up = |fd: libc::c_int| -> libc::c_int {
+            // SAFETY: duplicating a descriptor of our own
+            unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) }
+        };
+        let (exe, say_up) = (up(minder.as_raw_fd()), up(say.as_raw_fd()));
+        let share_up = t.share.as_ref().map(|s| up(s.as_raw_fd()));
+        if exe < 0 || say_up < 0 || share_up.is_some_and(|s| s < 0) {
+            fail(&mut say, format!("dup: {}", io::Error::last_os_error()));
+        }
+        // SAFETY: plain syscalls on our own process and descriptors
+        unsafe {
+            libc::setsid();
+            for fd in 0..3 {
+                libc::dup2(null.as_raw_fd(), fd);
+            }
+            libc::dup2(say_up, SAY);
+            match share_up {
+                Some(share) => libc::dup2(share, SHARE),
+                None => libc::close(SHARE),
+            };
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+        drop_caps(caps);
+        let mut args = vec![app.to_string_lossy().into_owned()];
+        args.extend(app_args.iter().cloned());
+        let err = command(
+            Path::new(&format!("/proc/self/fd/{exe}")),
+            &args,
+            env,
+            chdir,
+            cwd,
+        )
+        .arg0(DETACH_NAME)
+        .exec();
+        // SAFETY: the descriptor put there above
+        let mut say = unsafe { fs::File::from_raw_fd(SAY) };
+        fail(&mut say, format!("the minder: {err}"))
+    }
+    drop(say);
+    // SAFETY: reaping our own child, the one in between
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let mut msg = String::new();
+    let _ = said.read_to_string(&mut msg);
+    if msg.is_empty() {
+        0
+    } else {
+        eprintln!("sandpad: {msg}");
+        127
+    }
 }
 
 /// Enter the sandbox and run the command there; returns its exit code as a
-/// shell would report it. `caps` are the binary's file capabilities to keep
+/// shell would report it — or, detached, whether it started. `caps` are the binary's file capabilities to keep
 /// (`CAP_NET_RAW`), `chdir` the directory asked for, else the current one
 /// if the sandbox has it, else /.
 pub fn run(
@@ -300,9 +580,13 @@ pub fn run(
     app_args: &[String],
     env: &[EnvEdit],
     chdir: Option<&Path>,
-    new_session: bool,
+    joining: Joining,
     caps: &[String],
 ) -> i32 {
+    if joining == Joining::Detached {
+        return run_detached(t, app, app_args, env, chdir, caps);
+    }
+    let new_session = joining != Joining::Interactive;
     let cwd = std::env::current_dir().ok();
     if let Err(e) = enter(t.app) {
         die(1, format!("cannot join the running sandbox: {e}"));
@@ -328,27 +612,13 @@ pub fn run(
                 unsafe { libc::_exit(125) }
             }
         }
-        let dir = match chdir {
-            Some(d) => d.to_path_buf(),
-            None => cwd
-                .filter(|d| d.is_dir())
-                .unwrap_or_else(|| PathBuf::from("/")),
-        };
         drop_caps(caps);
-        let mut cmd = Command::new(app);
-        cmd.args(app_args).current_dir(&dir).env("PWD", &dir);
-        for e in env {
-            match e {
-                EnvEdit::Set(k, v) => cmd.env(k, v),
-                EnvEdit::Unset(k) => cmd.env_remove(k),
-            };
-        }
-        let err = cmd.exec();
+        let err = command(app, app_args, env, chdir, cwd).exec();
         eprintln!("sandpad: {}: {err}", app.display());
         // SAFETY: ending the forked child without running the parent's exit code
         unsafe { libc::_exit(127) }
     }
-    crate::net::forward_signals_to_pid(pid);
+    crate::net::forward_signals_to_group(pid);
     let mut status = 0;
     loop {
         // SAFETY: waiting for our own child
@@ -533,19 +803,12 @@ mod tests {
     #[test]
     fn a_sandbox_covers_a_command_needing_no_more() {
         let none = Provides::default();
-        let snap = Provides {
-            snap: true,
-            app: None,
-        };
         let app = Provides {
-            snap: false,
             app: Some("/home/u/bin/x".into()),
         };
-        assert!(none.covers(&none) && snap.covers(&none) && app.covers(&none));
-        assert!(snap.covers(&snap) && !none.covers(&snap) && !app.covers(&snap));
-        assert!(app.covers(&app) && !none.covers(&app) && !snap.covers(&app));
+        assert!(none.covers(&none) && app.covers(&none));
+        assert!(app.covers(&app) && !none.covers(&app));
         let other = Provides {
-            snap: false,
             app: Some("/home/u/bin/y".into()),
         };
         assert!(!other.covers(&app));

@@ -1,0 +1,572 @@
+# Architecture
+
+How `sandpad` works inside: which processes exist, who starts whom, what
+each one is for, and where in the source it lives. The README says what
+the options do; this file says how.
+
+- [The model in one page](#the-model-in-one-page)
+- [Source layout](#source-layout)
+- [Life of a run](#life-of-a-run)
+- [Process trees](#process-trees)
+- [Namespaces and uids](#namespaces-and-uids)
+- [Joining a running sandbox](#joining-a-running-sandbox)
+- [The daemon (`-Z`)](#the-daemon--z)
+- [Detached runs (`-d`)](#detached-runs--d)
+- [Signals and the terminal](#signals-and-the-terminal)
+- [Network (`-n`)](#network--n)
+- [The box and its system layers](#the-box-and-its-system-layers)
+- [Root on request (`-p root`)](#root-on-request--p-root)
+- [Devices (`-p usb`, `-p camera`)](#devices--p-usb--p-camera)
+- [Embedded helpers](#embedded-helpers)
+- [Files and locks](#files-and-locks)
+- [Looking at a running sandbox](#looking-at-a-running-sandbox)
+- [sandpad-ui](#sandpad-ui)
+- [Things that are not symmetric](#things-that-are-not-symmetric)
+
+## The model in one page
+
+Three words are used throughout:
+
+- A **box** is a directory, `~/sandpad/NAME`, holding what an app keeps: its
+  home, and optionally its own changes to the system. A box is data. It
+  exists whether or not anything runs.
+- A **sandbox** is a set of Linux namespaces with a filesystem view built
+  over a box. It is created by [bubblewrap](https://github.com/containers/bubblewrap)
+  (`bwrap`) and exists only while processes are in it.
+- A **run** is one invocation of `sandpad`. A run either *starts* a sandbox
+  or *joins* one that is already running.
+
+`sandpad` itself is a launcher. It does three things:
+
+1. turns its options into a `bwrap` command line and whatever has to exist
+   around it (mounted layers, a network, helper processes);
+2. decides whether a sandbox like the one asked for is already running, and
+   if so enters it instead of building a second one;
+3. stays around for as long as its job lasts, then cleans up.
+
+Everything sandboxing-related is done by the kernel and by `bwrap`.
+`sandpad` holds no privileges; neither does anything it starts, apart from
+the setuid `fusermount3` it uses to mount layers.
+
+There are two ways a program gets into a sandbox, and most of the design
+follows from the difference:
+
+| | bwrap starts it | sandpad joins it in |
+|---|---|---|
+| when | the run that starts a plain sandbox | every other run; every run of a `-Z` sandbox |
+| how | `bwrap ... app` | `setns()` into the namespaces, `fork()`, `exec` |
+| parent of the program | bwrap's init (pid 1 inside) | the joining `sandpad` (reads as 0 inside) |
+| AppArmor (Ubuntu) | bwrap's profile | unconfined |
+| code | `main.rs`, `net.rs` | `join.rs` |
+
+## Source layout
+
+A Cargo workspace of three crates.
+
+```
+crates/sandpad/          the launcher (binary `sandpad`)
+  src/main.rs            the whole run: options → bwrap arguments → join or start
+  src/cli.rs             option parsing, usage and help text
+  src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
+  src/join.rs            registry of running sandboxes, entering one, the daemon's locks
+  src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
+  src/unroot.rs          the nested user namespace that gives the app its real uid back
+  src/askroot.rs         -p root, host side: socket, bwrap arguments, the root runner
+  src/uevent.rs          -p usb: relaying udev events into the sandbox
+  src/tty.rs             -i: handing the terminal's foreground group to the command
+  src/util.rs            paths, mounts, xattrs, running tools, memfd binds, process names
+  keeper.c               embedded: what a -Z sandbox runs in the app's place
+  detach.c               embedded: the minder of a -d run
+  ttyexec.c              embedded: -i's launcher in front of an app bwrap starts
+  rootshim.c             embedded: LD_PRELOAD library for --root installers
+  build.rs               compiles the four C files; they are include_bytes!'d
+  tests/sandpad.rs       integration tests that run real sandboxes in scratch boxes
+
+crates/askroot/          -p root, both sides of the socket (lib + two binaries)
+  src/lib.rs             protocol, sudo/pkexec/su command-line parsers, the server
+  src/bin/shim.rs        `sandpad-askroot-shim`: stands in for sudo, pkexec, su inside
+  src/bin/dialog.rs      `sandpad-askroot-dialog`: the Approve/Deny window on the host
+
+crates/ui/               `sandpad-ui`: editor for sandboxed desktop launchers
+```
+
+`sandpad` is deliberately one binary that needs nothing installed next to
+it: the C helpers are compiled at build time and carried inside it. The two
+askroot binaries are the exception, found by lookup next to the executable
+under a libexec directory, or on `PATH`.
+
+## Life of a run
+
+`main()` in `main.rs` is one long function, in this order:
+
+1. **Parse** the options (`cli::parse`). The first non-option is the app;
+   everything after it is the app's own.
+2. **Resolve the app** to an absolute path, and note what it implies: an app
+   under `/snap` turns on `--snap`; an app outside every bound directory will
+   be bound in by itself.
+3. **Resolve the box** and, if it has system layers or root is asked for,
+   **mount the layers** on the host (`boxdir::mount_layer`). This takes the
+   box's `LayerLock`.
+4. **Build the bwrap arguments**: namespaces, uid mapping, system dirs,
+   `/proc`, `/dev`, `/tmp`, the box home as `$HOME`, the binds, the Wayland,
+   PipeWire and PulseAudio sockets, environment edits, the in-memory helper
+   files.
+5. **Compute the shape**: the options that decide what a program would see
+   inside, as a list of strings (`-b /path`, `-n`, `--snap`, `-w /dir`, …).
+6. **Look for a running sandbox** of that shape or name
+   (`join::Registry::find`). If there is one: **join** it and exit with the
+   command's status. The bwrap arguments built in step 4 are not thrown
+   away: the environment edits and capabilities in them are applied to the
+   joined command by hand.
+7. Otherwise **start** a sandbox:
+   - with `-Z`: fork the daemon, which carries on from here; the original
+     process registers the daemon and goes back to step 6 to join it;
+   - without: register this process and run bwrap, either by becoming it
+     (`exec`, when there is nothing to clean up afterwards) or by spawning
+     it and waiting (`net::run` when helpers are needed).
+8. **Clean up** (`Cleanup` and `LayerLock` drop): unmount layers if this was
+   the last sandbox on the box, remove the `-p root` socket and stray
+   mountpoints.
+
+## Process trees
+
+Names are as `ps` shows them. `bwrap` always appears twice: the outer
+process on the host side, and its child, which is pid 1 inside the sandbox
+and reaps whatever is orphaned there.
+
+**A plain run, nothing to clean up.** `sandpad` has become bwrap:
+
+```
+bwrap
+└─ bwrap                 pid 1 inside
+   ├─ dbus-daemon        the sandbox's own session bus
+   └─ app
+```
+
+**A plain run with helpers** (`-n`, `-p usb`, `-p root`, layers, `-i`):
+
+```
+sandpad                  waits for bwrap, forwards signals, cleans up
+├─ bwrap
+│  └─ bwrap              pid 1 inside
+│     ├─ dbus-daemon
+│     └─ app
+└─ sandpad-uevent        -p usb only
+pasta                    -n only; detaches itself, attached to the sandbox's netns
+```
+
+**A second run joining that sandbox:**
+
+```
+sandpad                  the joining run
+└─ app2                  inside the sandbox; its parent reads as 0 there
+```
+
+**A `-Z` sandbox with one attached and one detached run:**
+
+```
+sandpad-daemon -z NAME -b BOX
+├─ bwrap
+│  └─ bwrap              pid 1 inside
+│     ├─ sandpad-keeper          in the app's place; does nothing
+│     ├─ dbus-daemon
+│     └─ sandpad-detach app3     -d: holds the run's share for app3
+│        └─ app3
+└─ sandpad-uevent
+
+sandpad                  an attached run
+└─ app
+```
+
+The daemon starts as a child of the first run and is re-parented to the
+session manager when that run exits.
+
+## Namespaces and uids
+
+bwrap is given `--unshare-all`: new user, mount, PID, network, IPC, UTS and
+cgroup namespaces. Without `-n` the network namespace has only loopback.
+
+Your uid inside depends on the options:
+
+| Options | bwrap maps you to | The app runs as |
+|---|---|---|
+| none | your own uid | your uid |
+| `-n` or `-p root` | 0 | your uid, via a nested namespace |
+| `--root` | 0 | 0 (fake root) |
+
+**Why 0 under `-n`.** pasta configures the sandbox's network from outside
+and can only do so if its uid is root in the sandbox's user namespace.
+
+**How the app gets its uid back** (`unroot.rs`). The app is started through
+a wrapper, `unshare -U sh -c …`, that creates a second user namespace and
+waits. `sandpad` then writes that namespace's uid map from the outside:
+`1000 0 1`, "inside 1000 is the parent's 0". Two halves, because on Ubuntu
+a process in the sandbox has no capabilities to write its own map, while
+the creator of the sandbox may write it from the parent namespace.
+
+```
+host        uid 1000
+sandbox     uid 0      (bwrap --uid 0: map "0 1000 1")
+nested      uid 1000   (wrapper's unshare -U: map "1000 0 1")
+```
+
+Fake root is still your uid on the host: it grants nothing there, and files
+it creates are yours.
+
+**`--snap`.** Snap builds must not be able to create user namespaces (the
+Firefox snap crashes its tab processes where they can). Without a uid-0
+mapping this is bwrap's `--disable-userns`. With `-n` or `-p root` it is the
+sysctl `user.max_user_namespaces`, written into the sandbox's namespace
+before the app is released (`net.rs`, `userns_limit`): 1 where the app is
+un-rooted, the nested namespace taking the one slot, and 0 under `--root`.
+The limit is charged up the namespace tree, so it holds inside the nested
+namespace too.
+
+## Joining a running sandbox
+
+All of this is `join.rs`.
+
+**The registry.** A starting sandbox writes a file under
+`$XDG_RUNTIME_DIR/sandpad/`:
+
+```
+<key>-<provides>         pid and start time of the owning process,
+                         what the sandbox has, its shape (NUL-separated)
+<key>.lock               flock'd while entries of the key are read or written
+```
+
+- `<key>` is a hash of the shape, or with `-z ID` of the name alone.
+- `<provides>` is a hash of what the sandbox has *because of its app*:
+  today only the path of an app that had to be bound in by itself.
+
+Entries are never deleted on exit. A reader checks that the recorded pid
+still has the recorded start time (and is not a zombie); if not, the entry
+is stale and removed.
+
+**Matching.** A run joins an entry of its key whose sandbox has at least
+what its own app needs. With `-z ID` the name finds the sandbox and the
+shapes must then be equal, or the run stops and prints the difference.
+
+**Finding the process to enter.** From the recorded pid: the `bwrap` below
+it, bwrap's init below that, and the first child of the init. That last
+process (the app, or the keeper) is the target, because under `-n` it sits
+in the nested user namespace and that is the one to enter. A sandbox that
+is still starting is waited for, 5 seconds at most.
+
+**Entering** (`join::enter`). `pidfd_open(target)`, then one
+`setns(pidfd, USER|MNT|NET|IPC|UTS|PID[|CGROUP])`. One call rather than
+one per namespace: the kernel then checks each against the caller's host
+credentials, which own the sandbox's user namespace. Entering the user
+namespace first and the rest afterwards is refused on Ubuntu.
+
+A process cannot change its own PID namespace; `setns` only sets the one
+its children will be born in. So the next step is a `fork()`, and the
+child is the one inside.
+
+**Becoming the command** (`join::run`). The child does by hand what bwrap
+would have done: a session of its own (or the terminal's foreground group
+with `-i`), the working directory, the `--setenv`/`--unsetenv` edits,
+capabilities dropped to the binary's file capabilities with
+`no_new_privs` set (`drop_caps`), then `exec`. The parent waits and
+returns the command's exit status.
+
+## The daemon (`-Z`)
+
+A plain sandbox belongs to its first app: bwrap's init exits when that app
+does, and the kernel kills everything else in the PID namespace, joined
+commands included. `-Z` makes the sandbox belong to nobody.
+
+**Start.** The first run, having found nothing to join:
+
+1. creates `<entry>.users` and takes a shared `flock` on it;
+2. opens `<entry>.log`;
+3. forks. The child is the **daemon**: `setsid()`, stdin from `/dev/null`,
+   stdout and stderr to the log, renamed `sandpad-daemon`. It carries on as
+   a sandbox owner, with the **keeper** (`keeper.c`, a program that only
+   calls `pause()`) as bwrap's app;
+4. the parent registers the daemon's pid, waits until the sandbox is up
+   (60 seconds at most, or until the daemon dies, in which case it prints
+   the log), and joins it like any later run.
+
+So in a `-Z` sandbox no program is started by bwrap. Every run, the first
+too, is a joined one, and returns when its own command does.
+
+**Counting runs.** There is no counter. The count is the set of shared
+locks currently held on `<entry>.users`:
+
+- every run takes one before joining (`join::share`, from
+  `Registry::find`) and holds it until its process is gone. The kernel
+  releases it however the process ends;
+- the daemon runs a watcher thread (`join::Watcher`) blocked in
+  `flock(LOCK_EX)` on the same file. An exclusive lock is granted only when
+  no shared one is left, so the call returns exactly when the last run has
+  gone.
+
+**Stop.** The watcher sends SIGTERM to the outer bwrap. bwrap dies;
+`--die-with-parent` kills its init; with pid 1 gone the kernel kills the
+rest of the namespace, the keeper included. The daemon's main thread, which
+was waiting for bwrap, then cleans up and exits.
+
+The daemon keeps the exclusive lock until it has exited. A run that arrives
+during teardown fails to get its shared lock without blocking, treats the
+sandbox as going down, waits for the daemon to leave, and starts a new one.
+
+**Roles, in short:**
+
+| Process | Job |
+|---|---|
+| `sandpad-daemon` | owns bwrap and the helpers; decides when the sandbox ends |
+| `sandpad-keeper` | exists, so bwrap's init has something to wait for |
+| each run's `sandpad` | holds one shared lock while its command runs |
+
+With `-s` nobody can join, so `-Z` changes nothing there.
+
+## Detached runs (`-d`)
+
+`-d` starts the command and returns at once. The run's `sandpad` exits, so
+something else has to hold its shared lock for as long as the command
+lives. That is the **minder**, `detach.c`, shown as `sandpad-detach`.
+
+`join::run_detached`:
+
+1. writes the minder into a memfd (no sandbox needs to have the file);
+2. enters the sandbox and forks **twice**; the process in between exits.
+   An orphan goes to the init of its *parent's* PID namespace, and
+   `sandpad` is outside the sandbox's, so only a grandchild is adopted by
+   bwrap's init;
+3. the grandchild sets up what the command needs (own session, `/dev/null`
+   on 0–2, directory, environment, capabilities), puts a report pipe on
+   descriptor 3 and the shared lock on descriptor 4, and execs the minder
+   from the memfd;
+4. the minder forks; the child marks every descriptor above 2
+   close-on-exec and execs the command; the minder closes descriptor 3
+   once the exec has happened, or writes the error there;
+5. `sandpad` reads the pipe: empty means started, exit 0; otherwise it
+   prints the reason and exits 127.
+
+The minder then waits for the command and exits with it, which releases
+the lock. The command itself never holds the lock: its children would
+inherit it and keep the sandbox up after it.
+
+`-d` needs a sandbox to be left in: a running one, or with `-Z` one started
+for it. A run that would have to be the sandbox itself is refused. It
+excludes `-i`; the two and neither are `cli::Joining`.
+
+## Signals and the terminal
+
+**Forwarding** (`net.rs`). `sandpad` catches SIGINT, SIGTERM and SIGHUP and
+passes them on, since the thing it runs is in a session of its own and a
+terminal's Ctrl-C reaches only `sandpad`:
+
+- a sandbox owner forwards to the outer bwrap, which ends the sandbox;
+- a joined run forwards to the command's whole **process group**, as a
+  terminal would. To the one process alone it would not work: a shell
+  waiting for a command ends on SIGINT only if the command died of it, and
+  on SIGTERM it would die and leave the command behind.
+
+A joined command also has `PR_SET_PDEATHSIG` SIGKILL on its `sandpad`.
+
+**`-i`** (`tty.rs`). An interactive command must be the terminal's
+foreground process group, and that group must be one it can see. The
+group of `sandpad` is outside the PID namespace and reads as 0 inside,
+which makes a shell lose the terminal and its exit status at exit. So the
+command gets a group of its own *inside*, made the foreground one just
+before the exec: in Rust where `sandpad` forks the command itself (joined
+and approved-root commands), and by the embedded `ttyexec` where bwrap does
+the exec. `tty::Terminal` on the host remembers the previous foreground
+group and restores it afterwards.
+
+## Network (`-n`)
+
+`net::run` starts bwrap held on a pipe (`--block-fd`) and reads its first
+status message (`--json-status-fd`) for the pid of the init. Then, while
+the app has not started yet:
+
+1. [pasta](https://passt.top/) is run against `/proc/<init>/ns/{user,net}`
+   and configures an interface, routes, DNS forwarding and port forwards
+   in the sandbox's network namespace. It only *attaches* to namespaces
+   bwrap created, which Ubuntu's restriction on unprivileged user
+   namespaces does not gate. Further `-nIFACE` run pasta again for their
+   routes;
+2. sysctls are written through `nsenter`: `ping_group_range`, and the
+   `--snap` namespace limit;
+3. the udev relay and the `-p root` server are started;
+4. the block pipe is released and the app starts;
+5. the app's uid map is written (`unroot.rs`).
+
+`resolv.conf` inside is a file handed to bwrap from a pipe, naming pasta's
+DNS forwarder.
+
+## The box and its system layers
+
+`boxdir.rs`. A box is laid out like `/`:
+
+```
+<box>/home/USER          bound as $HOME
+<box>/usr etc opt var    upper layers of the system, once a --root run made them
+<box>/.work              overlay scratch space
+<box>/.mnt/user          the plain view, mounted while in use
+<box>/.mnt/root          the --root view, mounted while in use
+<box>/.mnt.lock          LayerLock
+```
+
+Without layers the host's `/usr`, `/etc` and `/opt` are bound read-only.
+
+With layers each system dir is a **fuse-overlayfs** mount: host dir as the
+read-only lower layer, the box's dir as the writable upper. The mounts are
+made on the host, by you, through setuid `fusermount3`, and then bound into
+the sandbox, so nothing inside needs a capability.
+
+There are two views of the same layers:
+
+- the **plain view** records the owner of what the app creates in an xattr
+  and reports from it, so what an installer put there reads as root's and
+  is read-only to the app;
+- the **`--root` view** reports every file as yours (root, inside), so an
+  installer can change whatever it can read. `-p root` mounts this view
+  for the whole sandbox.
+
+`rootshim.so` is preloaded into `--root` commands: it keeps the owner's
+permission bits in modes an installer sets (the overlay daemon is an
+unprivileged process and must be able to open what was just created) and
+makes `chown` to ids the sandbox doesn't have succeed.
+
+**LayerLock** decides who unmounts. It is a byte-range lock on
+`<box>/.mnt.lock`: byte 1 is read-locked by every sandbox on the box, byte
+0 write-locked during setup and teardown. Whoever can write-lock byte 1 at
+exit is the last one out and unmounts everything under `.mnt`.
+
+## Root on request (`-p root`)
+
+A program inside runs `sudo`, `pkexec` or `su`; you are asked on the host;
+if you approve, the command runs as uid 0 *of the sandbox*.
+
+```
+inside                               host
+sudo cmd
+ = sandpad-askroot-shim ──socket──▶  Server thread in the sandbox owner
+   (sends argv, cwd, env                 │ runs sandpad-askroot-dialog
+    and its stdin/out/err)               ▼ approved?
+                                     runner: fork, setns, fork, exec cmd
+   exits with cmd's status ◀──────── reply: status
+```
+
+- the **shim** is bound over the real `sudo`, `pkexec` and `su`; it parses
+  the command line as the real program would;
+- the **server** (`sandpad_askroot::Server`) is a thread of the process
+  that owns the sandbox, listening on a unix socket bound into it;
+- the **dialog** is a separate process because a window wants a main
+  thread of its own;
+- the **runner** (`askroot.rs`) enters the sandbox the way a joined command
+  does, but stays in the sandbox's first user namespace, where your uid is
+  0, and runs the command on the shim's descriptors.
+
+## Devices (`-p usb`, `-p camera`)
+
+`-p camera` binds the V4L2 and media nodes into the otherwise minimal
+`/dev`. `-p usb` binds the host's whole `/dev`.
+
+Hot-plug events are netlink multicasts in the host's network namespace,
+which a sandbox never sees. `uevent.rs` forks a relay, shown as
+`sandpad-uevent`: it subscribes to udev's group on the host, enters the
+sandbox's user and network namespaces, and re-sends every message there.
+
+## Embedded helpers
+
+| Source | Runs as | Where | How it gets there | Purpose |
+|---|---|---|---|---|
+| `keeper.c` | `sandpad-keeper` | inside | bound from a memfd | the app's place in a `-Z` sandbox |
+| `detach.c` | `sandpad-detach` | inside | exec'd from a memfd | holds a `-d` run's lock |
+| `ttyexec.c` | (becomes the app) | inside | bound from a memfd | `-i` foreground group before bwrap's exec |
+| `rootshim.c` | library | inside | bound from a memfd | `--root` installers on an unprivileged overlay |
+
+"Bound from a memfd" is `util::memfd_bind_args`: the bytes go into an
+anonymous in-memory file whose descriptor bwrap reads and materialises
+under the sandbox's runtime dir (`--ro-bind-data`). Nothing is written to
+disk or into the box.
+
+Two host-side helpers are forks of `sandpad` that rename themselves
+(`util::name_process`): `sandpad-daemon` and `sandpad-uevent`.
+
+## Files and locks
+
+Under `$XDG_RUNTIME_DIR/sandpad/`:
+
+| File | Written by | Meaning |
+|---|---|---|
+| `<key>.lock` | every run | `flock` while looking up or registering |
+| `<key>-<provides>` | the sandbox owner | registry entry |
+| `<entry>.users` | first run of a `-Z` sandbox | empty; the locks on it are the run count |
+| `<entry>.log` | the daemon | output of the daemon, bwrap and pasta |
+
+The locks, and what holding each one means:
+
+| Lock | Kind | Held by | Means |
+|---|---|---|---|
+| `<key>.lock` | `flock` exclusive | a run, briefly | "I am reading or writing entries of this key" |
+| `<entry>.users` | `flock` shared | each run, or its minder | "a command of mine is in this sandbox" |
+| `<entry>.users` | `flock` exclusive | the daemon | "nobody is left; the sandbox is going down" |
+| `<box>/.mnt.lock` byte 1 | OFD read | every sandbox on the box | "I use the box's layers" |
+| `<box>/.mnt.lock` byte 0 | OFD write | one, briefly | "I am mounting or unmounting" |
+
+All of them are released by the kernel when the holder dies, which is why
+no run has to sign out and a crash leaves nothing to repair.
+
+## Looking at a running sandbox
+
+The sandbox's own tree, for a `-Z` sandbox named `NAME`:
+
+```sh
+pstree -ap "$(pgrep -f '^sandpad-daemon -z NAME ')"
+```
+
+Everything inside, with the pids the sandbox itself sees:
+
+```sh
+d=$(pgrep -f '^sandpad-daemon -z NAME ')
+k=$(pgrep -P "$(pgrep -P "$(pgrep -P "$d" -x bwrap)")" -x sandpad-keeper)
+nsenter --preserve-credentials -U -m -p -t "$k" ps -eo pid,ppid,etime,args --forest
+```
+
+Host pid next to inside pid is the `NSpid:` line of `/proc/PID/status`.
+Programs of attached runs show parent 0 inside: their parent `sandpad` is
+outside the namespace.
+
+To stop one program, signal it or its `sandpad`. To stop a whole `-Z`
+sandbox, `kill` its `sandpad-daemon`; everything inside is killed with the
+namespace, without a clean shutdown.
+
+## sandpad-ui
+
+`crates/ui` is a separate desktop program (gpui-kit) and shares no code
+with the launcher. A sandboxed launcher is a `.desktop` file in
+`~/.local/share/applications` whose `Exec` line goes through `sandpad`.
+The UI reads everything from that line and writes it back, so it has no
+configuration of its own:
+
+- `exec.rs` parses and prints the `Exec` line. Its option table mirrors
+  `cli.rs` by hand and must be changed together with it;
+- `desktop.rs` is a line-preserving `.desktop` reader and writer;
+- `editor.rs` is the form; `rules.rs` holds per-program prefills (window
+  class, browser flags); `icon.rs` badges icons; `run.rs` launches.
+
+## Things that are not symmetric
+
+Worth knowing before changing anything:
+
+- **Only a program bwrap starts is under bwrap's AppArmor profile.** Joined
+  commands, so every program in a `-Z` sandbox, are not. Namespaces, binds,
+  dropped capabilities and `no_new_privs` are the same either way.
+- **A sandbox's contents are fixed by the run that starts it.** A later run
+  with other options is a different shape, hence a different sandbox, or
+  under `-z` a refusal. The one thing matched by need instead is an app
+  bound in by itself.
+- **A `-Z` sandbox goes down a moment after its last run returns**, not
+  before. A script that removes or resets a box right after the last
+  command can still find its layers mounted.
+- **What a command leaves running does not keep a `-Z` sandbox up.** Only
+  runs and minders hold the lock; leftovers die with the sandbox.
+- **The registry trusts pid plus start time.** Entries of dead sandboxes
+  stay on disk until a later run of the same key finds them stale.
+- **`cli.rs` and `crates/ui/src/exec.rs` are two copies of the option
+  table.** A new option needs both.

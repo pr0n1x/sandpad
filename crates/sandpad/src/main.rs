@@ -12,6 +12,7 @@ mod uevent;
 mod unroot;
 mod util;
 
+use cli::Joining;
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -20,6 +21,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use util::{die, home, output, realpath_e, realpath_m, warn, which};
 
 fn main() {
@@ -196,22 +198,35 @@ fn main() {
         None => (None, Vec::new()),
     };
 
-    // a snap's binary run directly (realpath /snap/foo/current/...): expose
-    // /snap and forbid nested user namespaces. Snap builds never run their own
-    // userns sandbox under snapd (AppArmor denies it), and e.g. the firefox
-    // snap segfaults in every content process when that path is reachable;
-    // with --disable-userns the app sees clone() fail and falls back cleanly,
-    // as under Flatpak. --disable-userns works by nesting a second userns,
-    // whose parent owns the netns — pasta can't control that from inside the
-    // nested ns, so with -n forbid userns creation via sysctl instead (net.rs)
-    let mut snap = false;
-    let mut snap_args: Vec<OsString> = Vec::new();
-    if let Some(rest) = app
+    // --snap, on by itself for a snap's binary run directly (realpath
+    // /snap/foo/current/...): expose /snap and forbid nested user namespaces,
+    // for everything in the sandbox, so the option shapes it (join.rs). Snap
+    // builds never run their own userns sandbox under snapd (AppArmor denies
+    // it), and e.g. the firefox snap segfaults in every content process when
+    // that path is reachable; with --disable-userns the app sees clone() fail
+    // and falls back cleanly, as under Flatpak. --disable-userns works by
+    // nesting a second userns, whose parent owns the netns — pasta can't
+    // control that from inside the nested ns, and the app's un-rooting
+    // (unroot.rs) is a nested userns itself. So where the uid is mapped to 0
+    // (-n, -p root) the ban is a limit set from outside instead (net.rs):
+    // one namespace, the un-rooting one, or none under --root
+    let uid0 = opts.net || opts.askroot;
+    let snap_app = app
         .as_ref()
         .and_then(|a| a.to_str())
-        .and_then(|a| a.strip_prefix("/snap/"))
-    {
-        snap = true;
+        .and_then(|a| a.strip_prefix("/snap/"));
+    let snap = opts.snap || snap_app.is_some();
+    let mut snap_args: Vec<OsString> = Vec::new();
+    if snap {
+        if !Path::new("/snap").is_dir() {
+            die(1, "--snap: there is no /snap here");
+        }
+        push(&mut snap_args, &["--ro-bind", "/snap", "/snap"]);
+        if !uid0 {
+            push(&mut snap_args, &["--unshare-user", "--disable-userns"]);
+        }
+    }
+    if let Some(rest) = snap_app {
         // launcher scripts exec "$SNAP/...", which snapd normally provides. The
         // name vars matter too: e.g. firefox keys per-install profile selection
         // on them — without SNAP_INSTANCE_NAME it hashes its versioned
@@ -223,9 +238,6 @@ fn main() {
         push(
             &mut snap_args,
             &[
-                "--ro-bind",
-                "/snap",
-                "/snap",
                 "--setenv",
                 "SNAP",
                 &format!("/snap/{name}/{rev}"),
@@ -237,14 +249,11 @@ fn main() {
                 name,
             ],
         );
-        if !opts.net {
-            push(&mut snap_args, &["--unshare-user", "--disable-userns"]);
-        }
     }
 
     // -n and -p root map the real uid to 0; un-root the app again unless
-    // --root asks for root or it's a snap (see unroot.rs)
-    let app_wrap: Vec<String> = if (opts.net || opts.askroot) && !snap && !opts.root {
+    // --root asks for root (see unroot.rs)
+    let app_wrap: Vec<String> = if uid0 && !opts.root {
         unroot::wrapper()
     } else {
         Vec::new()
@@ -302,7 +311,7 @@ fn main() {
         }
     }
 
-    let bx = boxdir::resolve(opts.box_.as_deref(), opts.app_box, app.as_deref(), &home);
+    let bx = boxdir::resolve(opts.box_.as_deref(), &home);
     if opts.reset {
         boxdir::reset_system(&bx);
         if app.is_none() {
@@ -369,7 +378,7 @@ fn main() {
     args.extend(net_args);
     args.extend(cap_args);
     push(&mut args, &["--die-with-parent"]);
-    if !opts.interactive {
+    if opts.joining != Joining::Interactive {
         push(&mut args, &["--new-session"]);
     }
     push(&mut args, &["--hostname", "sandpad"]);
@@ -479,8 +488,7 @@ fn main() {
     // -i on a terminal: the app runs under the ttyexec launcher, so it
     // starts as the terminal's foreground group inside its own pid
     // namespace (see tty.rs); the terminal is handed back when it exits
-    let terminal = opts
-        .interactive
+    let terminal = (opts.joining == Joining::Interactive)
         .then(|| tty::Terminal::capture(0))
         .flatten();
     let tty_wrap: Vec<String> = if terminal.is_some() {
@@ -491,15 +499,16 @@ fn main() {
     } else {
         Vec::new()
     };
-    // -Z: the keeper right in front of the app, after everything that
-    // execs its way to it, so it is the process bwrap's init waits for
-    let mut last_wrap = bus_wrap.clone();
-    if opts.linger {
-        let (fd, a, inside) = join::zygote_args(&runtime);
+    // -Z: the keeper a daemon's sandbox runs in place of an app (join.rs).
+    // Not with -s: nobody joins that sandbox, it ends with its app anyway
+    let daemon = opts.daemon && (!opts.separate || opts.zygote.is_some());
+    let last_wrap = bus_wrap.clone();
+    let keeper = daemon.then(|| {
+        let (fd, a, inside) = join::keeper_args(&runtime);
         args.extend(a);
         data_fds.push(fd);
-        last_wrap.push(inside.to_string_lossy().into_owned());
-    }
+        inside
+    });
     // -p root: the shim over sudo and pkexec, and the socket it reaches the
     // host by; the server behind it is bound once this run is known not to
     // join another sandbox (askroot_host below)
@@ -551,28 +560,19 @@ fn main() {
         push(&mut args, &["--unsetenv", "LD_PRELOAD"]);
     }
 
-    let app_prefix: Vec<String> = app_wrap
-        .iter()
-        .chain(&tty_wrap)
-        .chain(&last_wrap)
-        .cloned()
-        .collect();
-
     // a sandbox with the same box and the same shape already running gets
     // the command instead of a second sandbox (join.rs); -s opts out. What
     // shapes it: the options that decide what the app sees inside, not what
     // only concerns the command itself (chdir, the session, the environment).
-    // What the app itself adds (/snap, its own bind) is matched by need.
+    // What the app itself adds (its own bind) is matched by need.
     // -z ID names the sandbox instead: the name is all that has to match
     let provides = join::Provides {
-        snap,
         app: app_bound.then(|| app.clone()),
     };
     let needs = if opts.zygote.is_some() {
         join::Provides::default()
     } else {
         join::Provides {
-            snap: provides.snap,
             app: provides.app.clone(),
         }
     };
@@ -585,8 +585,9 @@ fn main() {
                 shape.push(option.to_string())
             }
         };
-        flag(opts.linger, "--linger");
+        flag(opts.daemon, "--daemon");
         flag(opts.root, "--root");
+        flag(snap, "--snap");
         flag(opts.askroot, "-p root");
         flag(
             opts.net,
@@ -646,47 +647,121 @@ fn main() {
         join::Registry::open(&runtime, &key)
     });
     let named = opts.zygote.as_deref().map(|name| (name, shape.as_slice()));
-    if let Some(target) = registry
-        .as_ref()
-        .and_then(|r| r.find(!app_wrap.is_empty(), &needs, named))
-    {
-        drop(registry); // the lock: others may look while we run
-                        // what of the bwrap command line concerns the command itself
-        let mut env: Vec<join::EnvEdit> = Vec::new();
-        let mut caps: Vec<String> = Vec::new();
-        let mut it = args.iter();
-        while let Some(a) = it.next() {
-            if a == "--setenv" {
-                if let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    env.push(join::EnvEdit::Set(k.clone(), v.clone()));
-                }
-            } else if a == "--unsetenv" {
-                if let Some(k) = it.next() {
-                    env.push(join::EnvEdit::Unset(k.clone()));
-                }
-            } else if a == "--cap-add" {
-                if let Some(c) = it.next() {
-                    caps.push(c.to_string_lossy().into_owned());
+    let nested = !app_wrap.is_empty();
+    // the command in a sandbox that is up, instead of a sandbox of its own
+    let join =
+        |target: join::Target, terminal: Option<tty::Terminal>, cleanup: Option<Cleanup>| -> ! {
+            // what of the bwrap command line concerns the command itself
+            let mut env: Vec<join::EnvEdit> = Vec::new();
+            let mut caps: Vec<String> = Vec::new();
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if a == "--setenv" {
+                    if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                        env.push(join::EnvEdit::Set(k.clone(), v.clone()));
+                    }
+                } else if a == "--unsetenv" {
+                    if let Some(k) = it.next() {
+                        env.push(join::EnvEdit::Unset(k.clone()));
+                    }
+                } else if a == "--cap-add" {
+                    if let Some(c) = it.next() {
+                        caps.push(c.to_string_lossy().into_owned());
+                    }
                 }
             }
-        }
-        let code = join::run(
-            &target,
-            &app,
-            &app_args,
-            &env,
-            opts.chdir.as_deref().or(opts.workdir.as_deref()),
-            !opts.interactive,
-            &caps,
-        );
-        drop(terminal);
-        drop(cleanup);
-        std::process::exit(code);
+            let chdir = opts.chdir.as_deref().or(opts.workdir.as_deref());
+            let code = join::run(&target, &app, &app_args, &env, chdir, opts.joining, &caps);
+            drop(terminal);
+            drop(cleanup);
+            std::process::exit(code)
+        };
+    if let Some(target) = registry
+        .as_ref()
+        .and_then(|r| r.find(nested, &needs, named, Duration::from_secs(5)))
+    {
+        drop(registry); // the lock: others may look while we run
+        join(target, terminal, Some(cleanup))
     }
-    if let Some(r) = registry.as_mut() {
-        r.register(&provides, &shape);
+    // --detach: only a command that joins can be left behind; this run
+    // would be the sandbox, and gone with it
+    if opts.joining == Joining::Detached && !daemon {
+        die(
+            1,
+            "--detach: no running sandbox to leave the app in; with -Z one is started for it",
+        );
+    }
+    // -Z: the sandbox is a daemon's, forked here, and this run joins it
+    // like the ones after it. What a run undoes when it ends, the terminal
+    // aside, is the daemon's to undo when the sandbox does
+    let mut keep: Option<join::Watcher> = None;
+    let mut terminal = terminal;
+    match (registry.as_mut(), daemon) {
+        (Some(r), true) => {
+            let prepared = r.daemon(&provides);
+            let log = fs::File::create(&prepared.log)
+                .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", prepared.log.display())));
+            // SAFETY: no other thread exists yet; each side goes on with
+            // what is its own
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                die(1, format!("fork: {}", std::io::Error::last_os_error()));
+            }
+            if pid > 0 {
+                std::mem::forget(cleanup);
+                drop(pipes);
+                drop(data_fds);
+                r.register(pid, &provides, &shape);
+                // gone before it is up: the entry is stale, the wait over
+                let Some(target) = r.find(nested, &needs, named, Duration::from_secs(60)) else {
+                    let said = fs::read_to_string(&prepared.log).unwrap_or_default();
+                    die(1, format!("the sandbox didn't start\n{}", said.trim_end()))
+                };
+                drop(registry);
+                join(target, terminal, None)
+            }
+            // the daemon: of no terminal and no session but its own, so it
+            // outlives the first run and keeps none of its descriptors (a
+            // pipe the caller reads to its end must end with the command)
+            std::mem::forget(terminal.take());
+            let null = fs::OpenOptions::new()
+                .read(true)
+                .open("/dev/null")
+                .unwrap_or_else(|e| die(1, format!("cannot open /dev/null: {e}")));
+            // SAFETY: plain syscalls on descriptors of our own
+            unsafe {
+                libc::setsid();
+                libc::dup2(null.as_raw_fd(), 0);
+                libc::dup2(log.as_raw_fd(), 1);
+                libc::dup2(log.as_raw_fd(), 2);
+            }
+            // listed as what it is, not as the first run it was forked from
+            let mut line = String::from("sandpad-daemon");
+            if let Some(name) = &opts.zygote {
+                line += &format!(" -z {name}");
+            }
+            line += &format!(" -b {}", bx.path().display());
+            util::name_process(c"sandpad-daemon", &line);
+            keep = Some(prepared.into_watcher());
+        }
+        (Some(r), false) => {
+            r.plain(&provides);
+            r.register(std::process::id() as i32, &provides, &shape);
+        }
+        (None, _) => {}
     }
     drop(registry);
+    // what bwrap runs: the app, or for the daemon the keeper
+    let (app, app_args, tty_wrap) = match (&keep, &keeper) {
+        (Some(_), Some(keeper)) => (keeper.clone(), Vec::new(), Vec::new()),
+        _ => (app, app_args, tty_wrap),
+    };
+    let app_prefix: Vec<String> = app_wrap
+        .iter()
+        .chain(&tty_wrap)
+        .chain(&last_wrap)
+        .cloned()
+        .collect();
     let askroot_host = askroot_socket.map(|sock| {
         cleanup.files.push(sock.clone());
         let box_name = bx
@@ -704,7 +779,7 @@ fn main() {
 
     let code = match pipes {
         None => {
-            if cleanup.is_empty() && terminal.is_none() {
+            if cleanup.is_empty() && terminal.is_none() && keep.is_none() {
                 // nothing to clean up afterwards: become bwrap
                 let err = Command::new("bwrap")
                     .args(&args)
@@ -724,6 +799,9 @@ fn main() {
                 .unwrap_or_else(|e| die(1, format!("cannot run bwrap: {e}")));
             drop(data_fds); // bwrap has them
             net::forward_signals_to(&child);
+            if let Some(keep) = keep {
+                keep.watch(child.id() as i32);
+            }
             net::exit_code(
                 child
                     .wait()
@@ -737,11 +815,12 @@ fn main() {
             &app_args,
             net::Helpers {
                 net: netconf.as_ref(),
-                snap,
+                userns_limit: (snap && uid0).then_some(u32::from(!app_wrap.is_empty())),
                 usb: opts.usb,
                 askroot: askroot_host,
                 unroot: !app_wrap.is_empty(),
                 data_fds,
+                keep,
             },
             pipes,
         ),

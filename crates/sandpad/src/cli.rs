@@ -49,7 +49,7 @@ impl CliError {
     }
 }
 
-const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
        sandpad [-b NAME|DIR] --reset-system";
 
 fn help() -> String {
@@ -81,24 +81,27 @@ options:
                       started under that name otherwise. A later run with
                       the same ID must give the same options: with other
                       ones it stops, reporting the difference
-  -Z, --linger        keep the sandbox until its last command exits: the
-                      app runs under a small init, so runs that joined
-                      outlive it. This run returns the app's status once
-                      they are done too. Without it the sandbox ends with
-                      its first app, taking the joined commands along
+  -Z, --daemon        keep the sandbox until its last command exits: a
+                      daemon holds it, the first run joins it like the
+                      later ones, and each returns when its own command
+                      does. Without it the sandbox ends with its first
+                      app, taking the joined commands along
+  -d, --detach        start the app in the sandbox and return at once: it
+                      runs there on its own, off the terminal, with no
+                      input or output, and counts as a run for as long as
+                      it lives. For a sandbox that is running, or with -Z
+                      one that is started for it. Not with -i
   -w, --bind DIR      rw-bind DIR at its real path; repeatable
   -W, --workdir DIR   rw-bind DIR at its real path and start the app there
                       (in the last one if repeated)
   -r, --ro-bind DIR   ro-bind DIR at its real path; repeatable
-  -d, --chdir DIR     start the app in DIR (overrides -W's chdir)
+  -c, --chdir DIR     start the app in DIR (overrides -W's chdir)
   -b, --box NAME|DIR  use box ~/sandpad/NAME, or the directory DIR
                       (default: the shared box ~/sandpad/default)
-  -a, --app-box       per-app box instead, named after the binary's path:
-                      /usr/bin/foo -> ~/sandpad/usr-bin-foo
-  -n, --net[IFACE]    outbound networking via pasta (rootless NAT); snap
-                      apps run as fake root inside. With an attached IFACE
-                      (-nenp39s0 / --net=enp39s0) traffic is pinned to that
-                      interface, bypassing e.g. a WireGuard default route;
+  -n, --net[IFACE]    outbound networking via pasta (rootless NAT). With
+                      an attached IFACE (-nenp39s0 / --net=enp39s0)
+                      traffic is pinned to that interface, bypassing e.g.
+                      a WireGuard default route;
                       further -nIFACE (-nenp39s0 -ntun0) add the routes of
                       those interfaces, e.g. a VPN's subnets
   -6, --ipv6          with -n: also enable IPv6 (default is IPv4-only)
@@ -133,6 +136,11 @@ options:
                       never reaching the host) that shows every system file
                       as root's, so installers can change anything readable;
                       e.g. 'sandpad --root -b mybox dpkg -i x.deb'
+  --snap              a sandbox for snap programs: /snap bound read-only
+                      and new user namespaces forbidden (snap builds crash
+                      where they can be created). On by itself for an app
+                      under /snap; give it to the other runs of the
+                      sandbox to have them join it
   --reset-system      reset the box's system to the host's, keeping its
                       home: removes the system layer (usr/ etc/ opt/ var/
                       and the overlay's scratch dirs). Refused while a
@@ -166,19 +174,31 @@ pub enum Listen {
     },
 }
 
+/// How a run stands to its command: -i, --detach, or neither.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Joining {
+    /// waits for the command and returns its status; the command is in a
+    /// session of its own, off the terminal's job control
+    #[default]
+    Attached,
+    /// -i: the same, the command keeping the terminal session
+    Interactive,
+    /// --detach: the command on its own in the sandbox, this run not waiting
+    Detached,
+}
+
 #[derive(Debug, Default)]
 pub struct Opts {
-    pub interactive: bool,
+    pub joining: Joining,
     pub separate: bool,
     /// -z ID: the name under which this sandbox is joined
     pub zygote: Option<String>,
     /// -Z: the sandbox outlives its first app while commands are joined
-    pub linger: bool,
+    pub daemon: bool,
     pub binds: Vec<Bind>,
     pub workdir: Option<PathBuf>,
     pub chdir: Option<PathBuf>,
     pub box_: Option<String>,
-    pub app_box: bool,
     pub net: bool,
     pub out_if: Option<String>,
     /// further -nIFACE: interfaces whose own routes are reachable as well
@@ -191,6 +211,8 @@ pub struct Opts {
     /// -p root: sudo/pkexec shims and the root service, asking the host
     pub askroot: bool,
     pub root: bool,
+    /// --snap: a snap sandbox, whatever the app
+    pub snap: bool,
     pub reset: bool,
     /// the app and its arguments, verbatim
     pub cmd: Vec<String>,
@@ -236,7 +258,8 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
             };
             match name {
                 "help" => return Err(CliError::Help),
-                "interactive" => o.interactive = true,
+                "interactive" => joining(&mut o, Joining::Interactive)?,
+                "detach" => joining(&mut o, Joining::Detached)?,
                 "bind" => o.binds.push(bind(false, &value(attached, &mut it, name)?)?),
                 "workdir" => {
                     let b = bind(false, &value(attached, &mut it, name)?)?;
@@ -248,10 +271,9 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                     o.chdir = Some(realpath_m(&PathBuf::from(value(attached, &mut it, name)?)))
                 }
                 "box" => o.box_ = Some(value(attached, &mut it, name)?),
-                "app-box" => o.app_box = true,
                 "separate" => o.separate = true,
                 "zygote" => o.zygote = Some(value(attached, &mut it, name)?),
-                "linger" => o.linger = true,
+                "daemon" => o.daemon = true,
                 "net" => {
                     o.net = true;
                     net_if(&mut o, attached.filter(|s| !s.is_empty()))
@@ -261,6 +283,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 "x11" => o.x11 = true,
                 "permissions" => permissions(&mut o, &value(attached, &mut it, name)?)?,
                 "root" => o.root = true,
+                "snap" => o.snap = true,
                 "reset-system" => o.reset = true,
                 _ => return Err(CliError::usage(format!("unrecognized option '--{name}'"))),
             }
@@ -274,14 +297,13 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
             let c = shorts[i];
             let rest: String = shorts[i + 1..].iter().collect();
             let attached = (!rest.is_empty()).then_some(rest);
-            let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z' | 'l');
+            let takes_value = matches!(c, 'w' | 'W' | 'r' | 'c' | 'b' | 'p' | 'z' | 'l');
             match c {
                 'h' => return Err(CliError::Help),
-                'i' => o.interactive = true,
+                'i' => joining(&mut o, Joining::Interactive)?,
                 's' => o.separate = true,
                 'z' => o.zygote = Some(value(attached, &mut it, "z")?),
-                'Z' => o.linger = true,
-                'a' => o.app_box = true,
+                'Z' => o.daemon = true,
                 '6' => o.ipv6 = true,
                 'x' => o.x11 = true,
                 'n' => {
@@ -297,7 +319,8 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                     o.binds.push(b)
                 }
                 'r' => o.binds.push(bind(true, &value(attached, &mut it, "r")?)?),
-                'd' => o.chdir = Some(realpath_m(&PathBuf::from(value(attached, &mut it, "d")?))),
+                'c' => o.chdir = Some(realpath_m(&PathBuf::from(value(attached, &mut it, "c")?))),
+                'd' => joining(&mut o, Joining::Detached)?,
                 'b' => o.box_ = Some(value(attached, &mut it, "b")?),
                 'p' => permissions(&mut o, &value(attached, &mut it, "p")?)?,
                 'l' => listen(&mut o, &value(attached, &mut it, "l")?)?,
@@ -317,6 +340,17 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
         return Err(CliError::usage("-l/--listen needs -n"));
     }
     Ok(o)
+}
+
+/// -i or --detach: one of them, any number of times
+fn joining(o: &mut Opts, how: Joining) -> Result<(), CliError> {
+    if o.joining != Joining::Attached && o.joining != how {
+        return Err(CliError::usage(
+            "--detach leaves the app no terminal: not with -i",
+        ));
+    }
+    o.joining = how;
+    Ok(())
 }
 
 /// -nIFACE: the first interface carries the default route, the ones after
@@ -445,18 +479,32 @@ mod tests {
         assert_eq!(o.box_.as_deref(), Some("mybox"));
         assert!(o.net);
         assert_eq!(o.out_if.as_deref(), Some("enp39s0"));
-        assert!(o.x11 && o.root);
+        assert!(o.x11 && o.root && !o.snap);
+        assert!(parse_ok(&["--snap", "app"]).snap);
+        assert_eq!(o.joining, Joining::Attached);
+        assert_eq!(
+            parse_ok(&["--detach", "-Z", "--detach", "app"]).joining,
+            Joining::Detached
+        );
+        parse_err(&["--detach", "-i", "app"]);
+        parse_err(&["-i", "--detach", "app"]);
+        // -d takes no value: what follows it in a cluster is more options
+        let d = parse_ok(&["-dZz", "ff", "app"]);
+        assert!(d.joining == Joining::Detached && d.daemon && d.zygote.as_deref() == Some("ff"));
+        parse_err(&["-di", "app"]);
         assert_eq!(o.cmd, ["app", "--flag", "-x"]); // the app's flags are its own
-        assert!(!o.separate && o.zygote.is_none() && !o.linger);
-        assert!(parse_ok(&["--linger", "-z", "ff", "app"]).linger);
+        assert!(!o.separate && o.zygote.is_none() && !o.daemon);
+        assert!(parse_ok(&["--daemon", "-z", "ff", "app"]).daemon);
         let o = parse_ok(&["-iZz", "ff", "app"]);
-        assert!(o.linger && o.interactive && o.zygote.as_deref() == Some("ff"));
+        assert!(o.daemon && o.joining == Joining::Interactive && o.zygote.as_deref() == Some("ff"));
         assert!(parse_ok(&["-s", "app"]).separate);
         assert!(parse_ok(&["--separate", "app"]).separate);
         assert_eq!(parse_ok(&["-zff", "app"]).zygote.as_deref(), Some("ff"));
         assert_eq!(parse_ok(&["-z", "ff", "app"]).zygote.as_deref(), Some("ff"));
         let o = parse_ok(&["-isz", "ff", "app"]);
-        assert!(o.interactive && o.separate && o.zygote.as_deref() == Some("ff"));
+        assert!(
+            o.joining == Joining::Interactive && o.separate && o.zygote.as_deref() == Some("ff")
+        );
         let o = parse_ok(&["--zygote=ff", "app"]);
         assert_eq!(o.zygote.as_deref(), Some("ff"));
         assert_eq!(
@@ -547,12 +595,12 @@ mod tests {
     #[test]
     fn clustered_shorts() {
         let o = parse_ok(&["-ix", "app"]);
-        assert!(o.interactive && o.x11);
+        assert!(o.joining == Joining::Interactive && o.x11);
         let o = parse_ok(&["-ibmybox", "app"]); // a value option eats the rest
-        assert!(o.interactive);
+        assert!(o.joining == Joining::Interactive);
         assert_eq!(o.box_.as_deref(), Some("mybox"));
         let o = parse_ok(&["-i6", "-b", "x", "app"]);
-        assert!(o.interactive && o.ipv6);
+        assert!(o.joining == Joining::Interactive && o.ipv6);
     }
 
     #[test]
@@ -639,10 +687,10 @@ mod tests {
         assert!(o.binds[1].ro);
         assert_eq!(o.binds[1].real, real.canonicalize().unwrap());
         assert_eq!(o.binds[1].symlink_from.as_deref(), Some(link.as_path()));
-        // -W binds and remembers the dir; -d wins over it and may not exist
+        // -W binds and remembers the dir; -c wins over it and may not exist
         let o = parse_ok(&["-W", real.to_str().unwrap(), "app"]);
         assert_eq!(o.workdir, Some(real.canonicalize().unwrap()));
-        let o = parse_ok(&["-d", &format!("{}/missing/../gone", d.display()), "app"]);
+        let o = parse_ok(&["-c", &format!("{}/missing/../gone", d.display()), "app"]);
         assert_eq!(o.chdir, Some(d.canonicalize().unwrap().join("gone")));
         let _ = fs::remove_dir_all(&d);
     }

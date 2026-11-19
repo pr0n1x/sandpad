@@ -1,4 +1,4 @@
-// rootshim.so, ttyexec and zygote are compiled here and embedded into the binary
+// rootshim.so, ttyexec, keeper and detach are compiled here and embedded into the binary
 // (see src/boxdir.rs, src/tty.rs and src/join.rs), so a single file is all that has to
 // be installed for them.
 use std::{env, path::PathBuf, process::Command};
@@ -9,7 +9,8 @@ fn main() {
     for (src, flags, name) in [
         ("rootshim.c", &["-shared", "-fPIC"][..], "rootshim.so"),
         ("ttyexec.c", &[][..], "ttyexec"),
-        ("zygote.c", &[][..], "zygote"),
+        ("keeper.c", &[][..], "keeper"),
+        ("detach.c", &[][..], "detach"),
     ] {
         println!("cargo:rerun-if-changed={src}");
         let status = Command::new(&cc)

@@ -149,8 +149,6 @@ pub enum BoxChoice {
     Default,
     /// -b NAME, or -b DIR when it has a slash
     Named(String),
-    /// -a
-    PerApp,
 }
 
 /// What a launcher's -l specs amount to, as sandpad reads them: `auto` and
@@ -186,14 +184,24 @@ pub fn listen_specs(mode: usize, ports: &str) -> Vec<String> {
     }
 }
 
+/// How a run stands to its command: -i, --detach, or neither. Mirrors
+/// `Joining` in crates/sandpad/src/cli.rs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Joining {
+    #[default]
+    Attached,
+    Interactive,
+    Detached,
+}
+
 /// sandpad's options, as text. Mirrors `Opts` in crates/sandpad/src/cli.rs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SandpadOpts {
-    pub interactive: bool,
+    pub joining: Joining,
     pub separate: bool,
     pub zygote: Option<String>,
     /// -Z
-    pub linger: bool,
+    pub daemon: bool,
     pub box_: BoxChoice,
     pub binds: Vec<Bind>,
     pub chdir: Option<String>,
@@ -209,6 +217,7 @@ pub struct SandpadOpts {
     pub usb: bool,
     pub askroot: bool,
     pub root: bool,
+    pub snap: bool,
 }
 
 impl SandpadOpts {
@@ -243,10 +252,11 @@ impl SandpadOpts {
                     })
                 };
                 match name {
-                    "interactive" => o.interactive = true,
+                    "interactive" => o.join(Joining::Interactive)?,
+                    "detach" => o.join(Joining::Detached)?,
                     "separate" => o.separate = true,
                     "zygote" => o.zygote = Some(value()?),
-                    "linger" => o.linger = true,
+                    "daemon" => o.daemon = true,
                     "bind" => o.binds.push(Bind {
                         kind: BindKind::Rw,
                         dir: value()?,
@@ -261,7 +271,6 @@ impl SandpadOpts {
                     }),
                     "chdir" => o.chdir = Some(value()?),
                     "box" => o.box_ = BoxChoice::Named(value()?),
-                    "app-box" => o.box_ = BoxChoice::PerApp,
                     "net" => {
                         o.net = true;
                         o.net_if(attached.filter(|s| !s.is_empty()));
@@ -271,6 +280,7 @@ impl SandpadOpts {
                     "x11" => o.x11 = true,
                     "permissions" => o.permissions(&value()?)?,
                     "root" => o.root = true,
+                    "snap" => o.snap = true,
                     _ => return None, // --reset-system has no launcher; anything else is unknown
                 }
                 continue;
@@ -281,7 +291,7 @@ impl SandpadOpts {
                 let c = shorts[k];
                 let rest: String = shorts[k + 1..].iter().collect();
                 let attached = (!rest.is_empty()).then_some(rest);
-                let takes_value = matches!(c, 'w' | 'W' | 'r' | 'd' | 'b' | 'p' | 'z' | 'l');
+                let takes_value = matches!(c, 'w' | 'W' | 'r' | 'c' | 'b' | 'p' | 'z' | 'l');
                 let mut value = || -> Option<String> {
                     attached.clone().or_else(|| {
                         let v = args.get(i).cloned();
@@ -292,11 +302,10 @@ impl SandpadOpts {
                     })
                 };
                 match c {
-                    'i' => o.interactive = true,
+                    'i' => o.join(Joining::Interactive)?,
                     's' => o.separate = true,
                     'z' => o.zygote = Some(value()?),
-                    'Z' => o.linger = true,
-                    'a' => o.box_ = BoxChoice::PerApp,
+                    'Z' => o.daemon = true,
                     '6' => o.ipv6 = true,
                     'l' => o.listen.push(value()?),
                     'x' => o.x11 = true,
@@ -317,7 +326,8 @@ impl SandpadOpts {
                         kind: BindKind::Ro,
                         dir: value()?,
                     }),
-                    'd' => o.chdir = Some(value()?),
+                    'c' => o.chdir = Some(value()?),
+                    'd' => o.join(Joining::Detached)?,
                     'b' => o.box_ = BoxChoice::Named(value()?),
                     'p' => o.permissions(&value()?)?,
                     _ => return None,
@@ -356,20 +366,32 @@ impl SandpadOpts {
         Some(())
     }
 
+    /// -i or --detach: one of them, as sandpad itself has it.
+    fn join(&mut self, how: Joining) -> Option<()> {
+        if self.joining != Joining::Attached && self.joining != how {
+            return None;
+        }
+        self.joining = how;
+        Some(())
+    }
+
     /// The options as arguments, in a fixed order.
     pub fn to_args(&self) -> Vec<String> {
         let mut a = Vec::new();
-        if self.interactive {
+        if self.joining == Joining::Interactive {
             a.push("-i".into());
         }
         if self.separate {
             a.push("-s".into());
         }
+        if self.joining == Joining::Detached {
+            a.push("-d".into());
+        }
         if let Some(z) = &self.zygote {
             a.push("-z".into());
             a.push(z.clone());
         }
-        if self.linger {
+        if self.daemon {
             a.push("-Z".into());
         }
         match &self.box_ {
@@ -378,7 +400,6 @@ impl SandpadOpts {
                 a.push("-b".into());
                 a.push(name.clone());
             }
-            BoxChoice::PerApp => a.push("-a".into()),
         }
         if self.net {
             a.push(format!("-n{}", self.out_if.as_deref().unwrap_or("")));
@@ -413,12 +434,15 @@ impl SandpadOpts {
         if self.root {
             a.push("--root".into());
         }
+        if self.snap {
+            a.push("--snap".into());
+        }
         for b in &self.binds {
             a.push(b.kind.flag().into());
             a.push(b.dir.clone());
         }
         if let Some(d) = &self.chdir {
-            a.push("-d".into());
+            a.push("-c".into());
             a.push(d.clone());
         }
         a
@@ -577,9 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn listen_and_linger_round_trip() {
+    fn listen_and_daemon_round_trip() {
         let l = Launch::parse("sandpad -Z -n -l 8080 --listen=80,443 -l 5353/udp app").unwrap();
-        assert!(l.opts.linger && l.opts.net);
+        assert!(l.opts.daemon && l.opts.net);
         assert_eq!(l.opts.listen, s(&["8080", "80,443", "5353/udp"]));
         assert_eq!(
             l.opts.to_args(),
@@ -625,7 +649,7 @@ mod tests {
 
     #[test]
     fn binds_and_paths() {
-        let exec = "/home/me/bin/sandpad -b runet -nenp39s0 -w /home/me/Видео -w /home/me/Soft -d /home/me /bin/qbittorrent %U";
+        let exec = "/home/me/bin/sandpad -b runet -nenp39s0 -w /home/me/Видео -w /home/me/Soft -c /home/me /bin/qbittorrent %U";
         let l = Launch::parse(exec).expect("parses");
         assert_eq!(l.sandpad, "/home/me/bin/sandpad");
         assert_eq!(l.opts.binds.len(), 2);

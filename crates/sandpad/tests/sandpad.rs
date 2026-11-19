@@ -398,8 +398,8 @@ fn binds_at_their_real_paths_with_the_symlink_recreated() {
         "via-link\n"
     );
     assert!(!s.dir.join("ro/x").exists());
-    // -d wins over -W's start dir
-    let o = s.sh(&["-W", &s.path("shared"), "-d", "/usr"], "pwd");
+    // -c wins over -W's start dir
+    let o = s.sh(&["-W", &s.path("shared"), "-c", "/usr"], "pwd");
     assert_eq!(lines(&o), ["/usr"]);
 }
 
@@ -451,7 +451,7 @@ fn an_app_outside_every_bind_is_bound_read_only_by_itself() {
 }
 
 #[test]
-fn default_and_per_app_boxes_are_created_under_home() {
+fn default_and_named_boxes_are_created_under_home() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     let s = Scratch::new("boxes");
     let rel_home = s.home();
@@ -460,14 +460,7 @@ fn default_and_per_app_boxes_are_created_under_home() {
     let o = s.sandpad().args(["sh", "-c", "true"]).output().unwrap();
     lines(&o);
     assert!(boxes.join("default").join(rel_home).is_dir());
-    // -a: named after the binary's path; -b NAME: under ~/sandpad
-    let o = s
-        .sandpad()
-        .args(["-a", "/usr/bin/sh", "-c", "true"])
-        .output()
-        .unwrap();
-    lines(&o);
-    assert!(boxes.join("usr-bin-sh").join(rel_home).is_dir());
+    // -b NAME: under ~/sandpad
     let o = s
         .sandpad()
         .args(["-b", "named", "sh", "-c", "true"])
@@ -718,12 +711,12 @@ fn a_run_like_a_running_sandbox_joins_it() {
     let mut a = hold(&s, &[], "touch /tmp/from-a; echo ready; exec sleep 30");
     // same box, same options: inside that sandbox — its /tmp, processes and
     // hostname; as the real uid, with bwrap's environment edits, without
-    // capabilities, in the -d directory
+    // capabilities, in the -c directory
     let o = s
         .sandpad()
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nowhere")
         .env("SESSION_MANAGER", "local/host:/nowhere")
-        .args(["-d", "/usr", "-b"])
+        .args(["-c", "/usr", "-b"])
         .arg(s.box_dir())
         .args([
             "sh",
@@ -854,30 +847,102 @@ fn a_run_like_a_running_sandbox_joins_it() {
 }
 
 #[test]
-fn linger_keeps_the_sandbox_for_the_commands_that_joined() {
+fn daemon_keeps_the_sandbox_for_the_commands_that_joined() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
-    let s = Scratch::new("linger");
+    let s = Scratch::new("daemon");
     let mut first = hold(
         &s,
-        &["--linger", "-z", "keep"],
+        &["--daemon", "-z", "keep"],
         "touch /tmp/from-first; echo ready; sleep 1; exit 7",
     );
     let mut joined = hold(
         &s,
         &["-Zz", "keep"],
-        "echo ready; sleep 3; test -e /tmp/from-first && touch \"$HOME/outlived\"",
+        "echo ready; sleep 4; test -e /tmp/from-first && touch \"$HOME/outlived\"",
     );
-    // the first app is long gone when the joined command finishes, in the
-    // same sandbox; the first run waits for it and reports its own status
+    // the first run ends with its own command, whatever else is running
+    assert_eq!(wait_for(&mut first, Duration::from_secs(3)).code(), Some(7));
+    assert!(joined.try_wait().unwrap().is_none(), "still running");
+    // a run joining now finds the sandbox the first one started, and what
+    // reads its output to the end isn't kept waiting by the sandbox
+    let see = "test -e /tmp/from-first && echo kept || echo own";
+    assert_eq!(lines(&s.sh(&["-Zz", "keep"], see)), ["kept"]);
     assert!(wait_for(&mut joined, Duration::from_secs(10)).success());
     assert!(s.box_home().join("outlived").exists());
-    assert_eq!(
-        wait_for(&mut first, Duration::from_secs(10)).code(),
-        Some(7)
-    );
-    // nobody joined: it ends with the app, as without the option
-    let o = s.sh(&["-Z"], "sleep 0.2 & exit 3");
+    // the last run gone, so is the sandbox: the next one starts it anew
+    assert_eq!(lines(&s.sh(&["-Zz", "keep"], see)), ["own"]);
+    // a run reports its command's status; what the command left running
+    // doesn't keep the sandbox up
+    let o = s.sh(&["-Z"], "sleep 30 & exit 3");
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+}
+
+#[test]
+fn a_signal_to_a_joined_run_reaches_all_of_its_command() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let s = Scratch::new("join-signal");
+    let mut keep = hold(&s, &["-Zz", "sig"], "echo ready; exec sleep 30");
+    let left = "ps -o args= -C sleep | grep -c 'sleep 77' || true";
+    for (sig, status) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        // a shell that waits for its command, not one that became it
+        let mut run = hold(&s, &["-Zz", "sig"], "echo ready; sleep 77; true");
+        assert_eq!(lines(&s.sh(&["-Zz", "sig"], left)), ["1"]);
+        // SAFETY: our own child's pid
+        unsafe { libc::kill(run.id() as i32, sig) };
+        // the shell alone would ignore the one and orphan sleep on the other
+        assert_eq!(
+            wait_for(&mut run, Duration::from_secs(5)).code(),
+            Some(status)
+        );
+        assert_eq!(lines(&s.sh(&["-Zz", "sig"], left)), ["0"]);
+    }
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(keep.id() as i32, libc::SIGTERM) };
+    wait_for(&mut keep, Duration::from_secs(10));
+}
+
+#[test]
+fn a_detached_command_is_left_in_the_sandbox_and_keeps_a_daemon_s_up() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let s = Scratch::new("detach");
+    // returns at once, though what reads its output to the end waits for it
+    let started = std::time::Instant::now();
+    let o = s.sh(
+        &["-dZz", "det"],
+        "touch /tmp/from-detached; sleep 3; touch \"$HOME/done\"",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // it is the sandbox's only run, and the sandbox is there: its minder
+    // a child of the sandbox's init
+    // (the run is back once the command has started, not once it has
+    // done anything)
+    let see = "sleep 0.5; test -e /tmp/from-detached && echo kept || echo own; \
+               ps -o ppid= -C sandpad-detach | tr -d ' ' | paste -sd,";
+    assert_eq!(lines(&s.sh(&["-Zz", "det"], see)), ["kept", "1"]);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(s.box_home().join("done").exists());
+    // with the command the sandbox is gone
+    assert_eq!(
+        lines(&s.sh(
+            &["-Zz", "det"],
+            "test -e /tmp/from-detached && echo kept || echo own"
+        )),
+        ["own"]
+    );
+    // nothing to be left in, and nothing to be left on
+    let o = s.sh(&["--detach"], "true");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("no running sandbox"), "{}", stderr(&o));
+    // joining a sandbox that is nobody's daemon works too
+    let mut a = hold(&s, &[], "echo ready; exec sleep 30");
+    let o = s.sh(&["--detach"], "touch \"$HOME/joined\"");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.box_home().join("joined").exists());
+    // SAFETY: our own child's pid
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    wait_for(&mut a, Duration::from_secs(10));
 }
 
 #[test]

@@ -8,6 +8,9 @@ that you don't fully trust.
 
 The project lives at <https://github.com/pr0n1x/sandpad>.
 
+How it works inside — the processes, namespaces, locks and source layout —
+is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Building and installing
 
 ```sh
@@ -45,7 +48,7 @@ on `PATH`. Nothing else needs them.
   through [pasta](https://passt.top/) while keeping the separate netns.
 - **A box per sandbox**: everything the app keeps lives in one directory,
   `~/sandpad/<name>/` — by default the shared box `~/sandpad/default`,
-  or a per-app / named box via `-a` / `-b`. The box is laid out like the
+  or a named box via `-b`. The box is laid out like the
   root filesystem:
   - `home/<user>` (the real home path under the box, e.g.
     `~/sandpad/default/home/user`) is bind-mounted as the app's `$HOME`;
@@ -88,14 +91,24 @@ on `PATH`. Nothing else needs them.
   then fails inside it and every tab crashes. `--disable-userns` makes the
   creation fail instead, and Firefox handles that case: it prints
   `CanCreateUserNamespace() clone() failure` once at startup and runs its
-  tabs without that layer, as it does under Flatpak. Under `-n` the bwrap
-  option would get in pasta's way, so the same ban is applied with the
-  sysctl `user.max_user_namespaces=0` once the network is up.
+  tabs without that layer, as it does under Flatpak. Under `-n` and
+  `-p root` the bwrap option would get in the way of pasta and of the
+  app's un-rooting (see `-n`), so there the same ban is the sysctl
+  `user.max_user_namespaces`, set from outside before the app starts: to
+  1, the one namespace that un-roots the app, or to 0 under `--root`.
+  All of this is what `--snap` stands for, and an app under `/snap` turns
+  it on by itself. It shapes the sandbox, so it counts when runs join (see
+  below): to run another program next to a snap, a shell say, give that
+  run `--snap` too — `sandpad -z ff -n --snap sh` joins
+  `sandpad -z ff -n /snap/firefox/current/usr/lib/firefox/firefox`, and
+  either of them may be the one that starts the sandbox. Without the
+  option the shell's sandbox is a different one, and under the same `-z`
+  name the run is refused, with `--snap` listed as the difference.
 
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--linger] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-d|--chdir DIR] [-b|--box NAME|DIR] [-a|--app-box] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
 
@@ -120,23 +133,40 @@ sandpad [-b NAME|DIR] --reset-system
   started under that name otherwise: `sandpad -z ff -b work -n firefox`,
   then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
   for one set of options: a run with the same ID but other options that
-  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--root`)
+  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--root`,
+  `--snap`)
   doesn't join and doesn't start — it exits with status 1, listing the
   options only the running sandbox has and the ones only the new run has.
-- `-Z`, `--linger` — keep the sandbox until its *last* command exits. A sandbox
+- `-Z`, `--daemon` — keep the sandbox until its *last* command exits. A sandbox
   normally is its first app's: bwrap's init, pid 1 of the pid namespace,
   exits when that app does, and the kernel kills everything else in the
   namespace — the commands of runs that joined included. With `-Z` the
-  app runs under a small keeper (embedded in the binary, bound inside from
-  memory) that outlives it for as long as joined commands are still there:
-  close the first program and the others go on. The first run itself stays
-  until then, since the network and the other helpers of the sandbox hang
-  off it, and then exits with its app's status; in a terminal it says so
-  and Ctrl-C ends the wait, and the sandbox with it. The sandbox's own
-  background processes (its session bus, what the app left running) don't
-  keep it up. Counts among the options that have to match for a join, so
-  give it to every run of the group: `sandpad -Z -z web -n firefox`
-  and `sandpad -Z -z web -n chromium` can be closed in either order.
+  sandbox is nobody's: the first run starts it as a daemon of its own
+  session, detached from the terminal, and then joins it like every run
+  after it. Each run so ends with its own command and returns its status,
+  whatever else is still running there — a script's result doesn't wait
+  for a long-running program started next to it — and the programs can be
+  closed in any order. The daemon stops the sandbox when the last run has
+  exited; what the commands left running in the background doesn't keep it
+  up. What the sandbox's own helpers print (bwrap, pasta) goes to
+  `$XDG_RUNTIME_DIR/sandpad/<entry>.log`, and is shown by the first run
+  if the sandbox fails to start. Counts among the options that have to
+  match for a join, so give it to every run of the group:
+  `sandpad -Z -z web -n firefox` and `sandpad -Z -z web -n chromium`.
+  With `-s` nobody can join, and the option changes nothing.
+- `-d`, `--detach` — start the app in the sandbox and return at once, with
+  status 0 once it is running (127 if it couldn't be started). The app is
+  left there on its own: in a session of its own, off the terminal, its
+  input and output `/dev/null`, a child of the sandbox's init rather than
+  of the `sandpad` that started it — closing the terminal or the shell it
+  was started from doesn't end it. It needs a sandbox to be left in: one
+  that is running (the run joins it), or with `-Z` one started for it; a
+  run that would have to be the sandbox itself is refused. In a `-Z`
+  sandbox the app counts as a run for as long as it lives, so it keeps the
+  sandbox up by itself: `sandpad -Z -z web -n -d firefox` starts a
+  browser and returns. What it leaves running when it exits doesn't. In a
+  sandbox without `-Z` it ends with the sandbox's first app like any
+  joined command. Not with `-i`.
 - `-w DIR`, `--bind DIR` — bind DIR read-write at its real path inside the
   sandbox; repeatable. This is the way to hand the app a specific
   project/data directory while the rest of `$HOME` stays hidden.
@@ -146,13 +176,11 @@ sandpad [-b NAME|DIR] --reset-system
 - `-W DIR`, `--workdir DIR` — like `-w`, and also start the app there (like
   `docker run -w`); if repeated, the app starts in the last one.
 - `-r DIR`, `--ro-bind DIR` — like `-w`, but read-only; repeatable.
-- `-d DIR`, `--chdir DIR` — start the app in DIR, overriding `-W`'s chdir.
+- `-c DIR`, `--chdir DIR` — start the app in DIR, overriding `-W`'s chdir.
 - `-b NAME|DIR`, `--box NAME|DIR` — the box to use (created if missing): a
   bare NAME means `~/sandpad/NAME`, anything containing a slash is taken
-  as a directory. Overrides `-a`.
-- `-a`, `--app-box` — use a per-app box named after the binary's path, with
-  dashes for slashes (`/usr/bin/foo` → `~/sandpad/usr-bin-foo`), instead
-  of the default shared box `~/sandpad/default` that all apps see together.
+  as a directory. Without it the app uses the shared box
+  `~/sandpad/default` that all apps see together.
 - `-n[IFACE]`, `--net[=IFACE]` — outbound internet access, still in a separate network
   namespace: bwrap creates the namespaces as usual, then `pasta` (rootless
   user-mode NAT, as used by Podman) *attaches* to the sandbox netns and relays
@@ -169,8 +197,6 @@ sandpad [-b NAME|DIR] --reset-system
   Ubuntu's userns restriction strips the sandboxed app of the capabilities
   needed to write its own uid map, so sandpad writes the map from outside,
   from the parent (sandpad) userns — joining one isn't gated, only creating.
-  Exception: snap apps keep the fake root, since their nested userns is
-  deliberately forbidden (see above).
   Requires the `passt` package. TCP/UDP (curl, browsers) work out
   of the box; `ping` replies additionally need unprivileged ping sockets
   enabled on the host — see the ICMP note in Notes below.
@@ -409,16 +435,17 @@ look inside. So by default a run whose box and options match a sandbox
 already running joins it instead, like `docker exec`: the command runs in
 that sandbox's namespaces — its processes, `/tmp`, IPC, hostname and
 network — as the same uid, with the same environment, working directory
-(`-d`/`-W`) and session (`-i`) rules a sandbox of its own would give it,
+(`-c`/`-W`) and session (`-i`) rules a sandbox of its own would give it,
 and is killed when the sandbox ends. `-s` starts a separate one as before.
 
 What has to match is every option that decides what the app would see
 inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
-`-l`, `-x`, `-p`, `--root`. The command, `-d`, `-i` and the environment don't
-count. What a sandbox has because of its app — `/snap` for a snap, an app
-outside every bind bound in by itself (see below) — is recorded with it,
-and a command joins if the sandbox has what it needs: a shell joins a
-snap's sandbox, a snap doesn't join a shell's. `-z ID` finds the sandbox
+`-l`, `-x`, `-p`, `--root`, `--snap` (given, or turned on by a snap app).
+The command, `-c`, `-i`, `-d` and the environment don't count. What a sandbox
+has because of its app — an app outside every bind bound in by itself
+(see below) — is recorded with it, and a command joins if the sandbox has
+what it needs: a shell joins such an app's sandbox, the app doesn't join
+a shell's. `-z ID` finds the sandbox
 by the name instead, skips that last check, and refuses to join when the
 options differ. A starting sandbox records its process under a hash of
 the options (or the name) in `$XDG_RUNTIME_DIR/sandpad/`;
@@ -435,8 +462,7 @@ exited is recognised by its process start time and ignored; one still
 starting is waited for, 5 s at most.
 
 The app name is resolved with `which`, so `sandpad ping` and
-`sandpad /usr/bin/ping` run the same binary and (with `-a`) use the same
-box. An app that lies outside everything the sandbox shows — not under the
+`sandpad /usr/bin/ping` run the same binary. An app that lies outside everything the sandbox shows — not under the
 system dirs, `/snap` or a `-w`/`-W`/`-r` bind, typically a binary built
 under the real home, which the box home hides — is bound into the sandbox
 by itself, read-only, at its own path, and leaves no trace in the box. Only

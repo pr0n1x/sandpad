@@ -28,8 +28,8 @@
 //! parent namespace. Both lines point at the same kernel uid; the second
 //! undoes the first for the app.
 //!
-//! Snaps keep the fake root: they run with --disable-userns, so the nested
-//! namespace can't be created. --root keeps it on purpose.
+//! --root keeps the fake root on purpose. A --snap sandbox, where apps must
+//! not be able to create user namespaces, allows exactly this one (net.rs).
 
 use crate::util::{die, gid, uid, warn};
 use std::fs;

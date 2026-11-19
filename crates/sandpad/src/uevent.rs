@@ -56,6 +56,7 @@ pub fn forward(child_pid: i32) -> Option<i32> {
             // SAFETY: plain syscalls
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                crate::util::name_process(c"sandpad-uevent", "sandpad-uevent");
                 libc::_exit(relay(host, user, net));
             }
         }

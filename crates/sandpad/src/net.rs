@@ -5,14 +5,14 @@
 //! network.
 
 use crate::cli::Listen;
-use crate::util::{die, output, run as run_tool};
+use crate::util::{die, output, run as run_tool, warn};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 /// A pipe, both ends close-on-exec as Rust makes everything it opens.
@@ -89,8 +89,9 @@ impl Pipes {
 pub struct Helpers<'a> {
     /// -n: pasta and the sysctls
     pub net: Option<&'a Net>,
-    /// a snap app: its userns ban goes in with the sysctls
-    pub snap: bool,
+    /// --snap where the uid is mapped to 0: how many user namespaces may
+    /// still be created in the sandbox — the app's un-rooting one, or none
+    pub userns_limit: Option<u32>,
     /// -p usb: the udev event relay
     pub usb: bool,
     /// -p root: the server for the sudo/pkexec shims inside
@@ -100,6 +101,8 @@ pub struct Helpers<'a> {
     /// files bwrap reads from memory at start (--ro-bind-data): the
     /// rootshim, the ttyexec launcher
     pub data_fds: Vec<OwnedFd>,
+    /// -Z, in the daemon: what stops the sandbox after its last run
+    pub keep: Option<crate::join::Watcher>,
 }
 
 pub struct Net {
@@ -147,6 +150,31 @@ fn listen_args(listen: &Listen) -> Vec<String> {
     vec!["-t".into(), tcp, "-u".into(), udp]
 }
 
+/// IFACE's own DNS servers, as addresses: what systemd-resolved has for
+/// the link, else what NetworkManager got for it (DHCP's, a profile's).
+/// resolved can have none while the link has some: with a VPN up,
+/// NetworkManager may hand resolved only the VPN's servers and leave the
+/// other links' out.
+fn iface_dns(iface: &str) -> Vec<String> {
+    let addresses = |text: &str| -> Vec<String> {
+        text.split(|c: char| c.is_whitespace() || c == '|')
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+            .map(String::from)
+            .collect()
+    };
+    // "Link 2 (enp39s0): 192.168.0.1 ..."
+    let resolved = output("resolvectl", &["dns", iface])
+        .map(|o| addresses(o.split_once("):").map_or("", |(_, s)| s)))
+        .unwrap_or_default();
+    if !resolved.is_empty() {
+        return resolved;
+    }
+    // "192.168.0.1 | 10.0.0.1", one line per IP version
+    output("nmcli", &["-g", "IP4.DNS,IP6.DNS", "device", "show", iface])
+        .map(|o| addresses(&o))
+        .unwrap_or_default()
+}
+
 pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &Listen) -> Net {
     let mut net = Net {
         listen_args: listen_args(listen),
@@ -183,10 +211,14 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
     // forward DNS to IFACE's own upstream servers instead — not the global
     // list, which may hold servers only reachable through the tunnel being
     // bypassed. --dns-host takes one server per IP version
-    if let Some(upstream) = output("resolvectl", &["dns", iface]) {
-        let servers = upstream.split_once(':').map(|(_, s)| s).unwrap_or("");
-        let ns4 = servers.split_whitespace().find(|s| !s.contains(':'));
-        let ns6 = servers.split_whitespace().find(|s| s.contains(':'));
+    let servers = iface_dns(iface);
+    if servers.is_empty() {
+        warn(format!(
+            "no DNS server is known for {iface} (resolvectl, nmcli): names won't resolve inside"
+        ));
+    } else {
+        let ns4 = servers.iter().find(|s| !s.contains(':'));
+        let ns6 = servers.iter().find(|s| s.contains(':'));
         let pasta_has_dns_host = output("pasta", &["--help"])
             .or_else(|| {
                 Command::new("pasta")
@@ -199,10 +231,10 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
             .unwrap_or(false);
         if pasta_has_dns_host {
             if let Some(s) = ns4 {
-                net.out_args.extend(["--dns-host".into(), s.into()]);
+                net.out_args.extend(["--dns-host".into(), s.clone()]);
             }
             if let (Some(s), true) = (ns6, ipv6) {
-                net.out_args.extend(["--dns-host".into(), s.into()]);
+                net.out_args.extend(["--dns-host".into(), s.clone()]);
             }
         } else if let Some(s) = ns4 {
             // old pasta (< 2024_10_30, e.g. Ubuntu 24.04) can't retarget the
@@ -210,21 +242,28 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
             // server; --no-map-gw so a gateway-hosted DNS reaches the real
             // gateway instead of being remapped to the host; --dns none: no
             // "Couldn't get any nameserver" noise
-            net.dns_fwd = s.into();
+            net.dns_fwd = s.clone();
             net.fwd_args = vec!["--no-map-gw".into(), "--dns".into(), "none".into()];
         }
     }
     net
 }
 
-/// The pid of the running bwrap, for the signal handler.
+/// The pid of the running bwrap, or of a joined command, for the signal
+/// handler; and whether the signal is for that process's whole group.
 static CHILD: AtomicI32 = AtomicI32::new(0);
+static GROUP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn forward_signal(sig: libc::c_int) {
     let pid = CHILD.load(Ordering::SeqCst);
     if pid > 0 {
-        // SAFETY: plain syscall
-        unsafe { libc::kill(pid, sig) };
+        // SAFETY: plain syscalls. The group may not be one yet (the child
+        // not that far), or ever (-i without a terminal)
+        unsafe {
+            if !GROUP.load(Ordering::SeqCst) || libc::kill(-pid, sig) < 0 {
+                libc::kill(pid, sig);
+            }
+        }
     }
 }
 
@@ -235,8 +274,19 @@ pub fn forward_signals_to(child: &Child) {
     forward_signals_to_pid(child.id() as i32);
 }
 
-/// The same for a child known by pid (a forked one).
-pub fn forward_signals_to_pid(pid: i32) {
+/// The same for a joined command, forked by us into a session or at
+/// least a process group of its own: the signal goes to all of that
+/// group, as a terminal's Ctrl-C does to the foreground one. A shell
+/// waiting for a command ends on SIGINT only if the command did
+/// (`sh -c 'sleep 9'` shrugs off one sent to it alone), and one that dies
+/// alone, of SIGTERM, would leave the command behind in the sandbox.
+pub fn forward_signals_to_group(pid: i32) {
+    GROUP.store(true, Ordering::SeqCst);
+    forward_signals_to_pid(pid);
+}
+
+/// The same for a child known by pid.
+fn forward_signals_to_pid(pid: i32) {
     CHILD.store(pid, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: installing an async-signal-safe handler
@@ -271,11 +321,12 @@ pub fn run(
 ) -> i32 {
     let Helpers {
         net,
-        snap,
+        userns_limit,
         usb,
         askroot,
         unroot,
         data_fds,
+        keep,
     } = helpers;
     let Pipes {
         status,
@@ -378,13 +429,7 @@ pub fn run(
         // drops its file caps and only tries unprivileged ICMP datagram
         // sockets, gated by that sysctl; /proc/sys/net follows the writer's
         // netns. Only gid 0 is mapped in the sandbox userns, so "0 0" is the
-        // widest legal range. For snaps, zero max_user_namespaces: the app
-        // holds no caps and can't gain any under no_new_privs, so it cannot
-        // raise the limit back
-        let mut sysctls = String::from("echo 0 0 > /proc/sys/net/ipv4/ping_group_range");
-        if snap {
-            sysctls += "; echo 0 > /proc/sys/user/max_user_namespaces";
-        }
+        // widest legal range
         let _ = Command::new("nsenter")
             .args([
                 "--preserve-credentials",
@@ -394,7 +439,26 @@ pub fn run(
                 &child_pid.to_string(),
                 "sh",
                 "-c",
-                &sysctls,
+                "echo 0 0 > /proc/sys/net/ipv4/ping_group_range",
+            ])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    // --snap: no user namespaces beyond the one that un-roots the app,
+    // which its wrapper is about to create. The limit is the sandbox
+    // namespace's and counts those below it too, so it holds inside the
+    // un-rooted one; the app has no capabilities in the sandbox namespace
+    // and can't gain any under no_new_privs, so it can't raise it back
+    if let Some(limit) = userns_limit {
+        let _ = Command::new("nsenter")
+            .args([
+                "--preserve-credentials",
+                "-U",
+                "-t",
+                &child_pid.to_string(),
+                "sh",
+                "-c",
+                &format!("echo {limit} > /proc/sys/user/max_user_namespaces"),
             ])
             .stderr(std::process::Stdio::null())
             .status();
@@ -414,6 +478,10 @@ pub fn run(
     // the released app now creates its nested userns and waits for its map
     if unroot {
         crate::unroot::map_or_warn(child_pid, sandbox_ns.as_deref());
+    }
+    // everything a run can join is there: from here on the runs are counted
+    if let Some(keep) = keep {
+        keep.watch(child.id() as i32);
     }
     let status = child
         .wait()
