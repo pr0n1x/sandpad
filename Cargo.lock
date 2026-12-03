@@ -6380,7 +6380,7 @@ dependencies = [
 
 [[package]]
 name = "sandpad"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "sandpad-askroot",
@@ -6388,7 +6388,7 @@ dependencies = [
 
 [[package]]
 name = "sandpad-askroot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iced",
  "libc",
@@ -6396,7 +6396,7 @@ dependencies = [
 
 [[package]]
 name = "sandpad-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
 ]

@@ -16,4 +16,4 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-sandpad-askroot = { path = "../askroot", version = "0.1.0" }
+sandpad-askroot = { path = "../askroot", version = "0.2.0" }
