@@ -152,6 +152,8 @@ pub struct Draft {
     pub askroot: bool,
     pub root: bool,
     pub snap: bool,
+    /// --own paths: no field of their own yet, kept as the launcher has them
+    pub own: Vec<String>,
     pub joining: Joining,
     pub separate: bool,
     pub zygote: Entity<InputState>,
@@ -366,6 +368,7 @@ impl Draft {
             askroot: false,
             root: false,
             snap: false,
+            own: Vec::new(),
             joining: Joining::Attached,
             separate: false,
             zygote: input(window, cx, "sandbox id", ""),
@@ -438,6 +441,7 @@ impl Draft {
         self.askroot = o.askroot;
         self.root = o.root;
         self.snap = o.snap;
+        self.own = o.own.clone();
         self.binds = o
             .binds
             .iter()
@@ -568,6 +572,7 @@ impl Draft {
             askroot: self.askroot,
             root: self.root,
             snap: self.snap,
+            own: self.own.clone(),
         }
     }
 

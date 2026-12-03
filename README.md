@@ -63,6 +63,15 @@ on `PATH`. Nothing else needs them.
   `--root` run, see below) gets fuse-overlayfs layers over the first three
   and `/var` instead: installed software appears as part of the system,
   changes land in the box and the host stays untouched.
+- **Root's files read as nobody's**: the sandbox's user namespace has one
+  uid, yours, and an unprivileged namespace can't map the host's root, so
+  `ls -l /usr` shows `nobody:nogroup`. That is cosmetic except to programs
+  that check who owns what they trust: ssh refuses the files its system
+  config includes unless root or the caller owns them ("Bad owner or
+  permissions on /etc/ssh/ssh_config.d/…"). The files in
+  `/etc/ssh/ssh_config.d` are therefore shown as copies owned by you, same
+  contents and mode, made in memory when the sandbox starts; `--own PATH`
+  does the same for other files.
 - **Wayland GUI, GPU and sound**: the Wayland socket, `/dev/dri` and
   PipeWire/PulseAudio sockets are passed through. The host's D-Bus session
   bus is deliberately not: the sandbox gets a session bus of its own, a
@@ -133,8 +142,8 @@ sandpad [-b NAME|DIR] --reset-system
   started under that name otherwise: `sandpad -z ff -b work -n firefox`,
   then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
   for one set of options: a run with the same ID but other options that
-  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--root`,
-  `--snap`)
+  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--own`,
+  `--root`, `--snap`)
   doesn't join and doesn't start — it exits with status 1, listing the
   options only the running sandbox has and the ones only the new run has.
 - `-Z`, `--daemon` — keep the sandbox until its *last* command exits. A sandbox
@@ -340,6 +349,22 @@ sandpad [-b NAME|DIR] --reset-system
     anything a `--root` run installs. The dialog keeps you in the loop; it
     is not a boundary between the app and root, since the FUSE daemon
     sees both as the same host uid.
+- `--own PATH` — show the file PATH, or the files in the directory PATH
+  (not below it), as copies owned by you; repeatable. For programs that
+  refuse a file neither root nor the caller owns: root's files read as
+  nobody's in the sandbox (see above), and no unprivileged namespace can
+  change that. PATH is a path of the sandbox, real, without symlinked
+  directories on the way (`/usr/lib/…`, not `/lib/…`); a symlink as the
+  last component is followed to its file. It can lie anywhere the sandbox
+  binds from the host: the system dirs, `/snap`, a `-w`/`-r` directory.
+  The copies are made from memory when the sandbox starts, same contents
+  and mode, read-only: later changes of the original aren't seen, and
+  what needs a file root's rather than its own isn't helped. Files that
+  are yours already are left alone; one that can't be read stays as it is,
+  with a warning; a PATH that isn't there ends the run. Each copy is a
+  mount, so this is for a handful of configs (256 at most), not for
+  `/etc`. Under `--root` and `-p root` every system file reads as yours
+  anyway and the option does nothing. It shapes the sandbox, like a bind.
 - **The system layer** (no option: a box has one once `usr/`, `etc/`,
   `opt/` or `var/` exist in it, which a `--root` run creates; every start
   of that box then uses it, and `--reset-system` removes it) —

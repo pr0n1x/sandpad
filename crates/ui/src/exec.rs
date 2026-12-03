@@ -218,6 +218,8 @@ pub struct SandpadOpts {
     pub askroot: bool,
     pub root: bool,
     pub snap: bool,
+    /// --own paths, verbatim and in order
+    pub own: Vec<String>,
 }
 
 impl SandpadOpts {
@@ -281,6 +283,7 @@ impl SandpadOpts {
                     "permissions" => o.permissions(&value()?)?,
                     "root" => o.root = true,
                     "snap" => o.snap = true,
+                    "own" => o.own.push(value()?),
                     _ => return None, // --reset-system has no launcher; anything else is unknown
                 }
                 continue;
@@ -436,6 +439,10 @@ impl SandpadOpts {
         }
         if self.snap {
             a.push("--snap".into());
+        }
+        for p in &self.own {
+            a.push("--own".into());
+            a.push(p.clone());
         }
         for b in &self.binds {
             a.push(b.kind.flag().into());
@@ -598,6 +605,16 @@ mod tests {
         let mut o = l.opts.clone();
         o.out_if = None;
         assert_eq!(o.to_args(), s(&["-n"]));
+    }
+
+    #[test]
+    fn own_round_trips() {
+        let l = Launch::parse("sandpad --own /etc/a --own=/etc/b.d -n app").unwrap();
+        assert_eq!(l.opts.own, s(&["/etc/a", "/etc/b.d"]));
+        assert_eq!(
+            l.opts.to_args(),
+            s(&["-n", "--own", "/etc/a", "--own", "/etc/b.d"])
+        );
     }
 
     #[test]

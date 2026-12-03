@@ -499,6 +499,85 @@ fn usage_errors_and_help_through_the_binary() {
 }
 
 #[test]
+fn ssh_s_included_configs_are_the_caller_s() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let dir = Path::new("/etc/ssh/ssh_config.d");
+    let any = fs::read_dir(dir)
+        .map(|d| {
+            d.flatten().any(|e| {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(e.path()).is_ok_and(|m| m.is_file() && m.uid() == 0)
+            })
+        })
+        .unwrap_or(false);
+    require!(any, "no root-owned file in /etc/ssh/ssh_config.d");
+    let s = Scratch::new("owned");
+    // root's files are nobody's (65534) in the sandbox; these are copies,
+    // owned by whoever the app runs as, with the host's contents
+    let script = "for f in /etc/ssh/ssh_config.d/*; do \
+                    test -f \"$f\" && echo \"$(stat -L -c %u \"$f\") $(cksum < \"$f\")\"; done";
+    let host = Command::new("sh").args(["-c", script]).output().unwrap();
+    let expected: Vec<String> = lines(&host)
+        .iter()
+        .map(|l| l.replacen("0 ", &format!("{} ", uid()), 1))
+        .collect();
+    assert_eq!(lines(&s.sh(&[], script)), expected);
+    if net_works() {
+        assert_eq!(lines(&s.sh(&["-n"], script)), expected);
+    }
+    if have("ssh") {
+        let o = s.sh(&[], "ssh -G localhost >/dev/null");
+        assert!(o.status.success(), "ssh: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn own_shows_the_named_files_as_the_caller_s() {
+    use std::os::unix::fs::MetadataExt;
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let root_s = |p: &str| fs::metadata(p).is_ok_and(|m| m.is_file() && m.uid() == 0);
+    require!(
+        root_s("/etc/passwd") && root_s("/etc/group"),
+        "/etc/passwd and /etc/group aren't root's files"
+    );
+    let s = Scratch::new("own");
+    // a directory stands for the files in it; one of the caller's needs
+    // no copy and stays the file it is
+    let dir = s.dir.join("conf");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("mine"), "mine\n").unwrap();
+    fs::copy("/etc/passwd", dir.join("passwd")).unwrap();
+    let dir = dir.to_str().unwrap();
+    let script = format!(
+        "stat -c '%u %a' /etc/passwd /etc/group; cmp /etc/passwd {dir}/passwd && echo same; \
+         touch /etc/passwd 2>/dev/null || echo read-only; \
+         echo more >> {dir}/mine; cat {dir}/mine"
+    );
+    let mode = format!("{:o}", fs::metadata("/etc/passwd").unwrap().mode() & 0o777);
+    let mut opts = vec!["--own", "/etc/passwd", "--own=/etc/../etc/passwd"];
+    opts.extend(["-w", dir, "--own", dir]);
+    for extra in [None, net_works().then_some("-n")] {
+        opts.extend(extra);
+        assert_eq!(
+            lines(&s.sh(&opts, &script)),
+            [
+                format!("{} {mode}", uid()).as_str(),
+                "65534 644", // not named: root's, so nobody's
+                "same",
+                "read-only",
+                "mine",
+                "more",
+            ]
+        );
+        fs::write(Path::new(dir).join("mine"), "mine\n").unwrap();
+    }
+    // a path the sandbox doesn't have ends the run
+    let o = s.sh(&["--own", "/nonexistent"], "true");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("--own: /nonexistent"), "{}", stderr(&o));
+}
+
+#[test]
 fn system_layer_lifecycle() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     require!(have("fuse-overlayfs"), "fuse-overlayfs is not installed");

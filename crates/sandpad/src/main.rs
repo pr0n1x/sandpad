@@ -7,6 +7,7 @@ mod boxdir;
 mod cli;
 mod join;
 mod net;
+mod owned;
 mod tty;
 mod uevent;
 mod unroot;
@@ -453,6 +454,19 @@ fn main() {
     }
     args.extend(bind_args);
     args.extend(app_bind_args);
+    // files bwrap gets from memory (--ro-bind-data), their descriptors
+    // kept open until it has started
+    let mut data_fds: Vec<OwnedFd> = Vec::new();
+    // root's files that their readers insist on being root's or the
+    // caller's (ssh's included configs, and what --own names), as copies
+    // of the caller's: here the host's root is nobody. After every bind,
+    // which it reads the files through and must not be buried by. The
+    // --root view shows them as yours anyway
+    if !root_view {
+        let (fds, a) = owned::args(&args, &opts.own);
+        args.extend(a);
+        data_fds.extend(fds);
+    }
     args.extend([
         "--perms".into(),
         "0700".into(),
@@ -476,9 +490,6 @@ fn main() {
             p.into_os_string(),
         ]);
     }
-    // files bwrap gets from memory (--ro-bind-data), their descriptors
-    // kept open until it has started
-    let mut data_fds: Vec<OwnedFd> = Vec::new();
     // --root / -p root: the rootshim, into the runtime dir
     if root_view {
         let (fd, a) = boxdir::rootshim_args(&runtime);
@@ -600,6 +611,12 @@ fn main() {
         flag(opts.x11, "-x");
         flag(opts.camera, "-p camera");
         flag(opts.usb, "-p usb");
+        let mut own: Vec<&Path> = opts.own.iter().map(PathBuf::as_path).collect();
+        own.sort();
+        own.dedup();
+        for path in own {
+            flag(true, &format!("--own {}", path.display()));
+        }
         match &opts.listen {
             cli::Listen::Auto => {}
             cli::Listen::None => shape.push("-l none".into()),

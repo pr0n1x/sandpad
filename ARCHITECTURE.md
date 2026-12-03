@@ -71,6 +71,7 @@ crates/sandpad/          the launcher (binary `sandpad`)
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
   src/unroot.rs          the nested user namespace that gives the app its real uid back
+  src/owned.rs           root's files a reader wants owned by root or you (ssh, --own), as your copies
   src/askroot.rs         -p root, host side: socket, bwrap arguments, the root runner
   src/uevent.rs          -p usb: relaying udev events into the sandbox
   src/tty.rs             -i: handing the terminal's foreground group to the command
@@ -209,6 +210,15 @@ host        uid 1000
 sandbox     uid 0      (bwrap --uid 0: map "0 1000 1")
 nested      uid 1000   (wrapper's unshare -U: map "1000 0 1")
 ```
+
+**The host's root is nobody inside**, in every row: an unprivileged
+namespace maps your uid and nothing else. ssh won't read an included system
+config that neither root nor the caller owns, so the files of
+`/etc/ssh/ssh_config.d` are bound over with their own contents
+(`owned.rs`, `--ro-bind-data`): bwrap creates the copies as the sandbox's
+uid, which is yours. The `--root` view of a system layer reports every file
+as yours already and gets no copies. `--own PATH` adds files to the
+built-in ones.
 
 Fake root is still your uid on the host: it grants nothing there, and files
 it creates are yours.

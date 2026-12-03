@@ -49,7 +49,7 @@ impl CliError {
     }
 }
 
-const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+const USAGE: &str = "usage: sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--own PATH]... [--root] [--snap] /usr/bin/someapp [args...]
        sandpad [-b NAME|DIR] --reset-system";
 
 fn help() -> String {
@@ -136,6 +136,12 @@ options:
                       never reaching the host) that shows every system file
                       as root's, so installers can change anything readable;
                       e.g. 'sandpad --root -b mybox dpkg -i x.deb'
+  --own PATH          show the file PATH, or the files in the directory
+                      PATH, as copies owned by you; repeatable. Root's
+                      files read as nobody's in the sandbox, and some
+                      programs refuse a config that neither root nor
+                      the caller owns. (ssh's /etc/ssh/ssh_config.d is
+                      done by itself; not needed under --root)
   --snap              a sandbox for snap programs: /snap bound read-only
                       and new user namespaces forbidden (snap builds crash
                       where they can be created). On by itself for an app
@@ -213,6 +219,9 @@ pub struct Opts {
     pub root: bool,
     /// --snap: a snap sandbox, whatever the app
     pub snap: bool,
+    /// --own PATH: files shown as copies owned by the caller (owned.rs);
+    /// paths of the sandbox, absolute
+    pub own: Vec<PathBuf>,
     pub reset: bool,
     /// the app and its arguments, verbatim
     pub cmd: Vec<String>,
@@ -284,6 +293,9 @@ pub fn parse(args: Vec<String>) -> Result<Opts, CliError> {
                 "permissions" => permissions(&mut o, &value(attached, &mut it, name)?)?,
                 "root" => o.root = true,
                 "snap" => o.snap = true,
+                "own" => o
+                    .own
+                    .push(absolute(&PathBuf::from(value(attached, &mut it, name)?))),
                 "reset-system" => o.reset = true,
                 _ => return Err(CliError::usage(format!("unrecognized option '--{name}'"))),
             }
@@ -481,6 +493,11 @@ mod tests {
         assert_eq!(o.out_if.as_deref(), Some("enp39s0"));
         assert!(o.x11 && o.root && !o.snap);
         assert!(parse_ok(&["--snap", "app"]).snap);
+        assert_eq!(
+            parse_ok(&["--own", "/etc/a/../b", "--own=/c", "app"]).own,
+            [PathBuf::from("/etc/b"), PathBuf::from("/c")]
+        );
+        parse_err(&["--own"]);
         assert_eq!(o.joining, Joining::Attached);
         assert_eq!(
             parse_ok(&["--detach", "-Z", "--detach", "app"]).joining,
