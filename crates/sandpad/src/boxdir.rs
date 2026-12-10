@@ -3,8 +3,8 @@
 //! writable upper layers of the system, once a `--root` run created them.
 
 use crate::util::{
-    absent_ok, die, exists, gid, has_mounts_under, has_xattr, is_mountpoint, mounts_under, or_warn,
-    realpath_m, run, set_xattr, uid, warn,
+    absent_ok, exists, gid, has_mounts_under, has_xattr, is_mountpoint, mounts_under, realpath_m,
+    run, set_xattr, uid, warn,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -33,6 +33,33 @@ pub fn rootshim_inside(runtime: &Path) -> PathBuf {
     runtime.join(ROOTSHIM_NAME)
 }
 
+/// How preparing a box fails.
+#[derive(Debug, thiserror::Error)]
+pub enum BoxError {
+    #[error("cannot create {path}")]
+    Create { path: PathBuf, source: io::Error },
+    #[error("{path} is in use (its layers are mounted); stop its sandboxes first")]
+    InUse { path: PathBuf },
+    #[error("cannot remove {path}")]
+    Remove { path: PathBuf, source: io::Error },
+    #[error("cannot open {path}")]
+    OpenLock { path: PathBuf, source: io::Error },
+    #[error("cannot lock {path}")]
+    Lock { path: PathBuf, source: io::Error },
+    #[error(
+        "this box has a system layer, which needs fuse-overlayfs (apt install fuse-overlayfs)"
+    )]
+    NoFuseOverlayfs,
+    #[error("fuse-overlayfs failed to mount {dir}")]
+    Mount { dir: PathBuf },
+    #[error(
+        "--own: {path} is not in the sandbox (give its real path, without symlinked directories)"
+    )]
+    OwnOutside { path: PathBuf },
+    #[error("--own: more than {max} files")]
+    OwnTooMany { max: usize },
+}
+
 pub struct BoxDir {
     path: PathBuf,
     /// `<box>$HOME`, bound as the sandbox $HOME
@@ -48,7 +75,7 @@ impl BoxDir {
 
 /// -b: a bare NAME is a box under ~/sandpad, anything with a slash is a
 /// directory; default: the shared box ~/sandpad/default.
-pub fn resolve(opt: Option<&str>, home: &Path) -> BoxDir {
+pub fn resolve(opt: Option<&str>, home: &Path) -> Result<BoxDir, BoxError> {
     let boxes = home.join("sandpad");
     let path = match opt {
         Some(s) if s.contains('/') => realpath_m(Path::new(s)),
@@ -57,12 +84,14 @@ pub fn resolve(opt: Option<&str>, home: &Path) -> BoxDir {
     };
     let rel_home = home.strip_prefix("/").unwrap_or(home);
     let box_home = path.join(rel_home);
-    fs::create_dir_all(&box_home)
-        .unwrap_or_else(|e| die(1, format!("cannot create {}: {e}", box_home.display())));
-    BoxDir {
+    fs::create_dir_all(&box_home).map_err(|source| BoxError::Create {
+        path: box_home.clone(),
+        source,
+    })?;
+    Ok(BoxDir {
         path,
         home: box_home,
-    }
+    })
 }
 
 /// --reset-system: back to the host's system, home untouched. Not while a
@@ -71,25 +100,21 @@ pub fn resolve(opt: Option<&str>, home: &Path) -> BoxDir {
 /// with nobody there, what is still mounted was left by a sandbox that
 /// died without taking it down, and goes now — unless something holds it
 /// (a sandbox from before the lock), which is in use after all.
-pub fn reset_system(b: &BoxDir) {
-    let lock = LayerLock::acquire(b);
+pub fn reset_system(b: &BoxDir) -> Result<(), BoxError> {
+    let lock = LayerLock::acquire(b)?;
     if !lock.alone() || !unmount_under(&b.path.join(".mnt")).is_empty() {
-        die(
-            1,
-            format!(
-                "{} is in use (its layers are mounted); stop its sandboxes first",
-                b.path.display()
-            ),
-        );
+        return Err(BoxError::InUse {
+            path: b.path.clone(),
+        });
     }
     make_removable(&b.path.join(".work")); // overlay scratch dirs can be mode 000
     for d in LAYERED.iter().chain([".work", ".mnt"].iter()) {
         let p = b.path.join(d);
         if p.exists() {
-            fs::remove_dir_all(&p)
-                .unwrap_or_else(|e| die(1, format!("cannot remove {}: {e}", p.display())));
+            fs::remove_dir_all(&p).map_err(|source| BoxError::Remove { path: p, source })?;
         }
     }
+    Ok(())
 }
 
 /// `chmod -R u+rwX`: give the owner access to everything under `dir`, so
@@ -103,15 +128,14 @@ fn make_removable(dir: &Path) {
         return;
     }
     let opened = |p: &Path, mode: u32| {
-        or_warn(
-            format!("cannot make {} removable", p.display()),
-            fs::set_permissions(p, fs::Permissions::from_mode(mode)),
-        );
+        if let Err(error) = fs::set_permissions(p, fs::Permissions::from_mode(mode)) {
+            warn(format!("cannot make {} removable: {error}", p.display()));
+        }
     };
     opened(dir, meta.mode() | 0o700);
     if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
+        for entry in rd.flatten() {
+            let p = entry.path();
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => make_removable(&p),
                 Ok(m) if m.is_file() => opened(&p, m.mode() | 0o600),
@@ -162,7 +186,7 @@ const USERS: i64 = 1;
 impl LayerLock {
     /// Byte 0 exclusively, byte 1 shared: the box is ours to set up. Waits
     /// for a sandbox setting up or taking down.
-    fn acquire(b: &BoxDir) -> LayerLock {
+    fn acquire(b: &BoxDir) -> Result<LayerLock, BoxError> {
         let path = b.path.join(".mnt.lock");
         let file = fs::OpenOptions::new()
             .read(true)
@@ -170,24 +194,29 @@ impl LayerLock {
             .create(true)
             .truncate(false)
             .open(&path)
-            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", path.display())));
-        let lock = LayerLock {
+            .map_err(|source| BoxError::OpenLock {
+                path: path.clone(),
+                source,
+            })?;
+        // not a LayerLock yet: one that failed to lock has no layers to
+        // take down when it goes
+        for (byte, kind) in [(SETUP, libc::F_WRLCK), (USERS, libc::F_RDLCK)] {
+            set_lock(&file, byte, kind, true).map_err(|source| BoxError::Lock {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        Ok(LayerLock {
             file,
             mnt: b.path.join(".mnt"),
-        };
-        for (byte, kind) in [(SETUP, libc::F_WRLCK), (USERS, libc::F_RDLCK)] {
-            lock.set(byte, kind, true)
-                .unwrap_or_else(|e| die(1, format!("cannot lock {}: {e}", path.display())));
-        }
-        lock
+        })
     }
 
     /// Set up: let others start and stop. Still a user.
     fn setup_done(&self) {
-        or_warn(
-            "cannot release the box's setup lock",
-            self.set(SETUP, libc::F_UNLCK, true),
-        );
+        if let Err(error) = self.set(SETUP, libc::F_UNLCK, true) {
+            warn(format!("cannot release the box's setup lock: {error}"));
+        }
     }
 
     /// Is this the only sandbox on the box? Yes leaves byte 1 write-locked:
@@ -197,27 +226,33 @@ impl LayerLock {
     }
 
     fn set(&self, byte: i64, kind: i32, wait: bool) -> io::Result<()> {
-        let fl = libc::flock {
-            l_type: kind as i16,
-            l_whence: libc::SEEK_SET as i16,
-            l_start: byte,
-            l_len: 1,
-            l_pid: 0,
-        };
-        let cmd = if wait {
-            libc::F_OFD_SETLKW
-        } else {
-            libc::F_OFD_SETLK
-        };
-        loop {
-            // SAFETY: a valid descriptor and a filled-in flock
-            if unsafe { libc::fcntl(self.file.as_raw_fd(), cmd, &fl) } == 0 {
-                return Ok(());
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
+        set_lock(&self.file, byte, kind, wait)
+    }
+}
+
+/// Lock or unlock one byte of the lock file, as an open file description
+/// lock; `wait` for whoever holds it.
+fn set_lock(file: &fs::File, byte: i64, kind: i32, wait: bool) -> io::Result<()> {
+    let fl = libc::flock {
+        l_type: kind as i16,
+        l_whence: libc::SEEK_SET as i16,
+        l_start: byte,
+        l_len: 1,
+        l_pid: 0,
+    };
+    let cmd = if wait {
+        libc::F_OFD_SETLKW
+    } else {
+        libc::F_OFD_SETLK
+    };
+    loop {
+        // SAFETY: a valid descriptor and a filled-in flock
+        if unsafe { libc::fcntl(file.as_raw_fd(), cmd, &fl) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -307,14 +342,11 @@ pub fn plain() -> Layer {
 /// reused, not remounted; the last sandbox to leave the box unmounts
 /// (LayerLock), and everything here runs under its setup lock, so the
 /// mounts seen are the mounts there are.
-pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
+pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
     if !exists("fuse-overlayfs") {
-        die(
-            1,
-            "this box has a system layer, which needs fuse-overlayfs (apt install fuse-overlayfs)",
-        );
+        return Err(BoxError::NoFuseOverlayfs);
     }
-    let lock = LayerLock::acquire(b);
+    let lock = LayerLock::acquire(b)?;
     // /var only exists in the sandbox with a layer: package managers need it.
     // dpkg's and apt's lock files are root-only on the host, so they can't be
     // copied up to be opened for writing; shadow them with empty box files
@@ -333,7 +365,9 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
                 None => Ok(()),
             }
             .and_then(|()| fs::File::create(&shadow).map(drop));
-            or_warn(format!("cannot shadow /{f} in the box"), made);
+            if let Err(error) = made {
+                warn(format!("cannot shadow /{f} in the box: {error}"));
+            }
         }
     }
     work_dir(b);
@@ -360,8 +394,10 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
         let upper = b.path.join(d);
         let work = b.path.join(".work").join(d);
         for p in [&mnt, &upper, &work] {
-            fs::create_dir_all(p)
-                .unwrap_or_else(|e| die(1, format!("cannot create {}: {e}", p.display())));
+            fs::create_dir_all(p).map_err(|source| BoxError::Create {
+                path: p.clone(),
+                source,
+            })?;
         }
         if !is_mountpoint(&mnt) {
             let mut opts = format!(
@@ -376,10 +412,7 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
                 opts += ",xattr_permissions=2";
             }
             if !run("fuse-overlayfs", &["-o", &opts, &mnt.to_string_lossy()]) {
-                die(
-                    1,
-                    format!("fuse-overlayfs failed to mount {}", dir.display()),
-                );
+                return Err(BoxError::Mount { dir });
             }
         }
         layer
@@ -388,7 +421,7 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
     }
     lock.setup_done();
     layer.lock = Some(lock);
-    layer
+    Ok(layer)
 }
 
 /// --root: the shim, handed to bwrap from memory and bound inside under
@@ -408,10 +441,9 @@ fn forget_old_rootshim(b: &BoxDir) {
         return;
     }
     let forget = |p: &Path| {
-        or_warn(
-            format!("cannot remove {}", p.display()),
-            absent_ok(fs::remove_file(p)),
-        );
+        if let Err(error) = absent_ok(fs::remove_file(p)) {
+            warn(format!("cannot remove {}: {error}", p.display()));
+        }
     };
     forget(&b.path.join(".work/rootshim.so"));
     let placeholder = b.path.join("usr/lib").join(ROOTSHIM_NAME);
@@ -441,20 +473,20 @@ fn mark_root(b: &BoxDir) {
         fn label(&mut self, p: &Path, mode: u32) {
             use std::os::unix::fs::PermissionsExt;
             let value = format!("0:0:{mode:o}");
-            let labelled = set_xattr(p, OWNER_XATTR, &value).or_else(|e| {
+            let labelled = set_xattr(p, OWNER_XATTR, &value).or_else(|error| {
                 // a user xattr takes write access to the file itself: lend
                 // it to a read-only one for the moment of the labelling
-                if e.kind() != io::ErrorKind::PermissionDenied {
-                    return Err(e);
+                if error.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(error);
                 }
                 let real = mode & 0o7777;
                 fs::set_permissions(p, fs::Permissions::from_mode(real | 0o200))?;
                 let set = set_xattr(p, OWNER_XATTR, &value);
                 fs::set_permissions(p, fs::Permissions::from_mode(real)).and(set)
             });
-            if let Err(e) = labelled {
+            if let Err(error) = labelled {
                 self.count += 1;
-                self.first.get_or_insert_with(|| (p.to_path_buf(), e));
+                self.first.get_or_insert_with(|| (p.to_path_buf(), error));
             }
         }
     }
@@ -499,25 +531,25 @@ fn mark_root(b: &BoxDir) {
     // the stamp says "all labelled up to here": the next run comes back to
     // what this one could not label
     match unlabelled.first {
-        Some((path, e)) => warn(format!(
-            "{} of the box's system files could not be labelled root's, the first {}: {e}",
+        Some((path, error)) => warn(format!(
+            "{} of the box's system files could not be labelled root's, the first {}: {error}",
             unlabelled.count,
             path.display()
         )),
-        None => or_warn(
-            format!("cannot write {}", stamp.display()),
-            fs::File::create(&stamp).map(drop),
-        ),
+        None => {
+            if let Err(error) = fs::File::create(&stamp) {
+                warn(format!("cannot write {}: {error}", stamp.display()));
+            }
+        }
     }
 }
 
 /// The box's `.work/`, where its layers keep their own files.
 fn work_dir(b: &BoxDir) {
     let work = b.path.join(".work");
-    or_warn(
-        format!("cannot create {}", work.display()),
-        fs::create_dir_all(&work),
-    );
+    if let Err(error) = fs::create_dir_all(&work) {
+        warn(format!("cannot create {}: {error}", work.display()));
+    }
 }
 
 /// dpkg's status is one file, so the first dpkg run in the box copies the
@@ -544,11 +576,11 @@ fn rebuild_dpkg_status(b: &BoxDir) {
         })
         .unwrap_or_default();
     let tmp = db.join("status.tmp");
-    or_warn(
-        "cannot update the box's dpkg status",
-        fs::write(&tmp, merge_status(&host_status, &box_status, &box_pkgs))
-            .and_then(|()| fs::rename(&tmp, db.join("status"))),
-    );
+    let written = fs::write(&tmp, merge_status(&host_status, &box_status, &box_pkgs))
+        .and_then(|()| fs::rename(&tmp, db.join("status")));
+    if let Err(error) = written {
+        warn(format!("cannot update the box's dpkg status: {error}"));
+    }
 }
 
 /// The host's status with the box's paragraphs for `box_pkgs` replacing the
@@ -620,15 +652,20 @@ mod tests {
         let d = scratch("box-naming");
         let home = d.join("home/user");
         let sb = home.join("sandpad");
-        assert_eq!(resolve(None, &home).path, sb.join("default"));
-        assert_eq!(resolve(Some("mybox"), &home).path, sb.join("mybox"));
+        assert_eq!(resolve(None, &home).unwrap().path, sb.join("default"));
+        assert_eq!(
+            resolve(Some("mybox"), &home).unwrap().path,
+            sb.join("mybox")
+        );
         let explicit = d.join("elsewhere/box");
         assert_eq!(
-            resolve(Some(explicit.to_str().unwrap()), &home).path,
+            resolve(Some(explicit.to_str().unwrap()), &home)
+                .unwrap()
+                .path,
             explicit
         );
         // the sandbox home is <box>$HOME and gets created
-        let b = resolve(Some("named"), &home);
+        let b = resolve(Some("named"), &home).unwrap();
         assert_eq!(b.path, sb.join("named"));
         assert_eq!(
             b.home,
@@ -645,7 +682,8 @@ mod tests {
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
             Path::new("/home/user"),
-        );
+        )
+        .unwrap();
         assert!(!has_layer(&b));
         fs::create_dir_all(b.path.join("etc/opt")).unwrap();
         fs::write(b.path.join("etc/opt/x"), "x").unwrap();
@@ -657,7 +695,7 @@ mod tests {
         .unwrap();
         fs::write(b.home.join("keep"), "k").unwrap();
         assert!(has_layer(&b));
-        reset_system(&b);
+        reset_system(&b).unwrap();
         assert!(!has_layer(&b));
         assert!(!b.path.join(".work").exists());
         assert_eq!(fs::read_to_string(b.home.join("keep")).unwrap(), "k");
@@ -689,7 +727,8 @@ mod tests {
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
             Path::new("/home/user"),
-        );
+        )
+        .unwrap();
         fs::create_dir_all(b.path.join(".work")).unwrap();
         fs::create_dir_all(b.path.join("usr/lib")).unwrap();
         fs::write(b.path.join(".work/rootshim.so"), "old").unwrap();
@@ -708,7 +747,8 @@ mod tests {
         let b = resolve(
             Some(d.join("box").to_str().unwrap()),
             Path::new("/home/user"),
-        );
+        )
+        .unwrap();
         fs::create_dir_all(b.path.join("usr/bin")).unwrap();
         let installed = b.path.join("usr/bin/tool");
         fs::write(&installed, "x").unwrap();

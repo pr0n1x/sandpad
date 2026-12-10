@@ -11,7 +11,7 @@ the same path.
 ## What Changes
 
 - `NetError` (thiserror) in `net.rs`; `net::run`, the pipe setup and
-  `net::config` return it, `RunError` takes it with `#[from]`.
+  `net::config` return it, and `unroot` with them, `RunError` takes it with `#[from]`.
 - A guard owns the processes `net::run` started and kills them when an
   error leaves the function, in place of the four `kill_all` calls.
 - The `--snap` limit, added as a `die` by ban-discarded-results, is a
@@ -30,4 +30,4 @@ the same path.
 
 ## Impact
 
-`crates/sandpad/src/net.rs`, `uevent.rs`, `tty.rs`, and the call sites in `lib.rs`.
+`crates/sandpad/src/net.rs`, `unroot.rs`, `uevent.rs`, `tty.rs`, and the call sites in `lib.rs`.

@@ -30,6 +30,8 @@ use util::{home, output, realpath_e, realpath_m, warn, which};
 pub enum RunError {
     #[error(transparent)]
     Cli(#[from] cli::CliError),
+    #[error(transparent)]
+    BoxDir(#[from] boxdir::BoxError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
     #[error("app not found: {name}")]
@@ -355,9 +357,9 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
     }
 
-    let bx = boxdir::resolve(opts.box_.as_deref(), &home);
+    let bx = boxdir::resolve(opts.box_.as_deref(), &home)?;
     if opts.reset {
-        boxdir::reset_system(&bx);
+        boxdir::reset_system(&bx)?;
         if app.is_none() {
             return Ok(ExitCode::SUCCESS);
         }
@@ -368,7 +370,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // system layer as uid 0, which the plain view's bookkeeping would deny
     let root_view = opts.root || opts.askroot();
     let layer = if boxdir::has_layer(&bx) || root_view {
-        boxdir::mount_layer(&bx, root_view)
+        boxdir::mount_layer(&bx, root_view)?
     } else {
         boxdir::plain()
     };
@@ -504,7 +506,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // which it reads the files through and must not be buried by. The
     // --root view shows them as yours anyway
     if !root_view {
-        let (fds, a) = owned::args(&args, &own);
+        let (fds, a) = owned::args(&args, &own)?;
         args.extend(a);
         data_fds.extend(fds);
     }

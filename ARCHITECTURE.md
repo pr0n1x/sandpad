@@ -136,9 +136,10 @@ process's exit ([How a run fails](#how-a-run-fails)).
 ## How a run fails
 
 A failure travels up as a value. Each module boundary has one error enum
-— `CliError`, `BoxError` (`boxdir`, `owned`, `unroot`), `JoinError`,
-`NetError` (`net`, `uevent`, `tty`), `AskError` in `sandpad-askroot` — and
-a function that can fail returns its module's. `run()` returns
+— `CliError`, `BoxError` (`boxdir`, `owned`), `JoinError`,
+`NetError` (`net`, `unroot`, `uevent`, `tty`), `AskError` in `sandpad-askroot` — and
+a function that can fail returns its module's. `owned` returns `BoxError`
+too: what `--own` names is part of preparing the box. `run()` returns
 `Result<ExitCode, RunError>`, where `RunError` holds the failures of
 `run()` itself and each module's error.
 
@@ -483,6 +484,11 @@ makes `chown` to ids the sandbox doesn't have succeed.
 `<box>/.mnt.lock`: byte 1 is read-locked by every sandbox on the box, byte
 0 write-locked during setup and teardown. Whoever can write-lock byte 1 at
 exit is the last one out and unmounts everything under `.mnt`.
+
+A setup that fails — a directory that cannot be created, a
+`fuse-overlayfs` that does not mount — returns a `BoxError` and drops the
+lock it took, so the layers it had mounted by then go with it unless
+another sandbox is on the box.
 
 ## Root on request (`-p root`)
 

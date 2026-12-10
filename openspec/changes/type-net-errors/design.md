@@ -6,7 +6,8 @@
 interface), `:354` (run `bwrap`), `:377` (`bwrap` reported no child
 pid), `:395`, `:419` (`pasta` failed), `:461` (`--snap` limit), `:489`
 (wait for `bwrap`). `:395`, `:419` and `:461` call
-`kill_all(&[child_pid, child.id()])` before `die`. `uevent.rs:60` is a
+`kill_all(&[child_pid, child.id()])` before `die`. `unroot.rs:114` (cannot run `nsenter`), reached only
+from `net::run` (type-box-errors D2). `uevent.rs:60` is a
 forked child's `_exit` with the relay's status. `tty::Terminal`
 (`tty.rs:107`) hands the foreground group back on drop.
 
@@ -32,7 +33,7 @@ warnings, D5 for forked children, D15 for thiserror and `#[from]`).
 `NetError`: `Pipe { source }`, `Fcntl { source }`,
 `NoInterface { iface }`, `Bwrap { source }`, `NoChildPid`,
 `Pasta { iface: Option<String> }` (the first interface's text names the
-`passt` package, as now), `SnapLimit`, `WaitBwrap { source }`.
+`passt` package, as now), `SnapLimit`, `WaitBwrap { source }`, `Nsenter { source }` (`unroot`).
 
 `Started`, a guard local to `net::run`, holds the pids of `bwrap` and of
 its child and calls `kill_all` in `Drop` unless disarmed; it is disarmed

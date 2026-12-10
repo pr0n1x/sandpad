@@ -625,6 +625,28 @@ fn a_run_that_fails_after_mounting_the_layers_unmounts_them() {
 }
 
 #[test]
+fn a_box_that_cannot_be_made_is_one_line_with_its_cause() {
+    let s = Scratch::new("box-fails");
+    let in_the_way = s.dir.join("file");
+    fs::write(&in_the_way, "").unwrap();
+    let o = s
+        .sandpad()
+        .arg("-b")
+        .arg(in_the_way.join("box"))
+        .arg("true")
+        .output()
+        .expect("runs sandpad");
+    assert_eq!(o.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        said.starts_with(&format!("sandpad: cannot create {}", in_the_way.display()))
+            && said.trim_end().ends_with("Not a directory (os error 20)")
+            && said.lines().count() == 1,
+        "{said}"
+    );
+}
+
+#[test]
 fn system_layer_lifecycle() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     require!(have("fuse-overlayfs"), "fuse-overlayfs is not installed");

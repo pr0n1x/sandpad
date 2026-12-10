@@ -22,7 +22,8 @@
 //! reports your uid, and a bind would be in the way of an installer
 //! replacing the file.
 
-use crate::util::{absolute, die, memfd_bind_args, uid, warn};
+use crate::boxdir::BoxError;
+use crate::util::{absolute, memfd_bind_args, uid, warn};
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -45,7 +46,10 @@ const MAX: usize = 256;
 ///
 /// What is built in is best effort and only root's files. What was asked
 /// for is anything not yours, and has to be there.
-pub fn args(mounts: &[OsString], asked: &[PathBuf]) -> (Vec<OwnedFd>, Vec<OsString>) {
+pub fn args(
+    mounts: &[OsString],
+    asked: &[PathBuf],
+) -> Result<(Vec<OwnedFd>, Vec<OsString>), BoxError> {
     let binds: Vec<(PathBuf, PathBuf)> = mounts
         .windows(3)
         .filter(|w| ["--bind", "--ro-bind", "--ro-bind-try"].contains(&w[0].to_str().unwrap_or("")))
@@ -84,13 +88,7 @@ pub fn args(mounts: &[OsString], asked: &[PathBuf]) -> (Vec<OwnedFd>, Vec<OsStri
                 }
             }
             Some(Ok(_)) => add(path, true),
-            _ => die(
-                1,
-                format!(
-                    "--own: {} is not in the sandbox (give its real path, without symlinked directories)",
-                    path.display()
-                ),
-            ),
+            _ => return Err(BoxError::OwnOutside { path: path.clone() }),
         }
     }
     for dir in DIRS {
@@ -117,14 +115,14 @@ pub fn args(mounts: &[OsString], asked: &[PathBuf]) -> (Vec<OwnedFd>, Vec<OsStri
             continue;
         };
         if fds.len() == MAX {
-            die(1, format!("--own: more than {MAX} files"));
+            return Err(BoxError::OwnTooMany { max: MAX });
         }
         let perms = format!("{:04o}", meta.mode() & 0o777);
         let (fd, a) = memfd_bind_args("sandpad-owned", &bytes, &perms, &inside);
         fds.push(fd);
         args.extend(a);
     }
-    (fds, args)
+    Ok((fds, args))
 }
 
 /// Where a path of the sandbox is on the host: under the source of the
