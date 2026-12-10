@@ -31,14 +31,16 @@ warnings, D5 for forked children, D15 for thiserror and `#[from]`).
 
 ## Approach
 
-`JoinError`: `OpenRegistry { path, source }`, `CreateDir { path, source }`,
-`Lock { path, source }`, `Mismatch { text }` (the listing `mismatch()`
+`JoinError`: `Open { path, source }`, `CreateDir { path, source }`,
+`Lock { path, source }`, `Mismatch { listing }` (what `mismatch()`
 builds), `Memfd { source }`, `WriteMinder { source }`, `Pipe { source }`,
-`Fork { source }`, `Enter { reason }` (what `enter` returns as a `String`
-today). All are built in the open.
+`Fork { source }`, `Wait { source }` (D3), and `Enter(#[from] EnterError)`
+(D2): the variant adds nothing to the call that failed, so `enter(pid)?`
+is enough. The others are built in the open.
 
-`Registry::open`, `find`, `users` and `join::run` return
-`Result<_, JoinError>`. `join::run` keeps returning the app's status, or
+`Registry::open`, `find`, `daemon`, `Daemon::into_watcher` and
+`join::run` return `Result<_, JoinError>`. `Registry::open` checks the
+`flock` it used to call unchecked (D4). `join::run` keeps returning the app's status, or
 127, as `Ok`.
 
 In a forked child the `fail` closure stays as it is: it writes the text

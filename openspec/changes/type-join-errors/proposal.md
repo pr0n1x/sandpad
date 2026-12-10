@@ -12,8 +12,8 @@ sees.
 
 - `JoinError` (thiserror) in `join.rs`; the registry and `join::run`
   return it, `RunError` takes it with `#[from]`.
-- `enter` returns `JoinError` in place of `String`; `share` in place of
-  `Result<_, ()>`.
+- `enter` returns an `EnterError` naming the system call, in place of
+  `String`; `share` says `GoingDown` in place of `()`.
 - The three `or_warn` calls are written out in place.
 - The four forked-child exits stay (design-typed-errors D5); their
   parents map what they read to variants.

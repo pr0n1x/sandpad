@@ -32,6 +32,8 @@ pub enum RunError {
     Cli(#[from] cli::CliError),
     #[error(transparent)]
     BoxDir(#[from] boxdir::BoxError),
+    #[error(transparent)]
+    Join(#[from] join::JoinError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
     #[error("app not found: {name}")]
@@ -701,13 +703,15 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
         shape
     };
-    let mut registry = (!opts.separate || opts.zygote.is_some()).then(|| {
+    let mut registry = if !opts.separate || opts.zygote.is_some() {
         let key = match &opts.zygote {
             Some(name) => join::key(&[format!("name={name}")]),
             None => join::key(&shape),
         };
-        join::Registry::open(&runtime, &key)
-    });
+        Some(join::Registry::open(&runtime, &key)?)
+    } else {
+        None
+    };
     let named = opts.zygote.as_deref().map(|name| (name, shape.as_slice()));
     let nested = !app_wrap.is_empty();
     // the command in a sandbox that is up, instead of a sandbox of its own
@@ -736,14 +740,15 @@ pub fn run() -> Result<ExitCode, RunError> {
         let code = join::run(&target, &app, &app_args, &env, chdir, opts.joining(), &caps);
         drop(terminal);
         drop(cleanup);
-        exit_status(code)
+        Ok(exit_status(code?))
     };
-    if let Some(target) = registry
-        .as_ref()
-        .and_then(|r| r.find(nested, &needs, named, Duration::from_secs(5)))
-    {
+    let running = match &registry {
+        Some(registry) => registry.find(nested, &needs, named, Duration::from_secs(5))?,
+        None => None,
+    };
+    if let Some(target) = running {
         drop(registry); // the lock: others may look while we run
-        return Ok(join(target, terminal, Some(cleanup)));
+        return join(target, terminal, Some(cleanup));
     }
     // --detach: only a command that joins can be left behind; this run
     // would be the sandbox, and gone with it
@@ -757,7 +762,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     let mut terminal = terminal;
     match (registry.as_mut(), daemon) {
         (Some(r), true) => {
-            let prepared = r.daemon(&provides);
+            let prepared = r.daemon(&provides)?;
             let log = fs::File::create(&prepared.log).map_err(|source| RunError::Open {
                 path: prepared.log.clone(),
                 source,
@@ -776,14 +781,14 @@ pub fn run() -> Result<ExitCode, RunError> {
                 drop(data_fds);
                 r.register(pid, &provides, &shape);
                 // gone before it is up: the entry is stale, the wait over
-                let Some(target) = r.find(nested, &needs, named, Duration::from_secs(60)) else {
+                let Some(target) = r.find(nested, &needs, named, Duration::from_secs(60))? else {
                     let said = fs::read_to_string(&prepared.log).unwrap_or_default();
                     return Err(RunError::SandboxNotStarted {
                         said: said.trim_end().to_string(),
                     });
                 };
                 drop(registry);
-                return Ok(join(target, terminal, None));
+                return join(target, terminal, None);
             }
             // the daemon: of no terminal and no session but its own, so it
             // outlives the first run and keeps none of its descriptors (a
@@ -810,7 +815,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             }
             line += &format!(" -b {}", bx.path().display());
             util::name_process(c"sandpad-daemon", &line);
-            keep = Some(prepared.into_watcher());
+            keep = Some(prepared.into_watcher()?);
         }
         (Some(r), false) => {
             r.plain(&provides);

@@ -48,7 +48,7 @@
 //! helpers print goes to `<entry>.log`.
 
 use crate::cli::Joining;
-use crate::util::{absent_ok, die, or_warn, warn};
+use crate::util::{absent_ok, warn};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -72,6 +72,10 @@ static DETACH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detach"));
 /// The minder's name as a process.
 const DETACH_NAME: &str = "sandpad-detach";
 
+/// The status of a --detach whose command did not start: a shell's
+/// "command not found", which README.md names.
+const DETACH_NOT_STARTED: i32 = 127;
+
 /// The keeper, handed to bwrap from memory and bound inside under the
 /// runtime dir; its path inside, to run there as the app.
 pub fn keeper_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, PathBuf) {
@@ -79,6 +83,43 @@ pub fn keeper_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, Path
     let (fd, args) = crate::util::memfd_bind_args(KEEPER_NAME, KEEPER, "0755", &inside);
     (fd, args, inside)
 }
+
+/// How finding a running sandbox, or running a command in one, fails.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    #[error("cannot create {path}")]
+    CreateDir { path: PathBuf, source: io::Error },
+    #[error("cannot open {path}")]
+    Open { path: PathBuf, source: io::Error },
+    #[error("cannot lock {path}")]
+    Lock { path: PathBuf, source: io::Error },
+    /// A sandbox of the name is running, shaped by other options.
+    #[error("{listing}")]
+    Mismatch { listing: String },
+    #[error("memfd_create")]
+    Memfd { source: io::Error },
+    #[error("writing the minder to memory")]
+    WriteMinder { source: io::Error },
+    #[error("pipe")]
+    Pipe { source: io::Error },
+    #[error("cannot join the running sandbox")]
+    Enter(#[from] EnterError),
+    #[error("fork")]
+    Fork { source: io::Error },
+    #[error("waiting for the command")]
+    Wait { source: io::Error },
+}
+
+/// The system call that kept this process out of a sandbox's namespaces.
+#[derive(Debug, thiserror::Error)]
+#[error("{call}")]
+pub struct EnterError {
+    pub call: &'static str,
+    pub source: io::Error,
+}
+
+/// A --daemon sandbox whose daemon is taking it down.
+struct GoingDown;
 
 /// The running sandbox: its app, whose namespaces are the ones to join
 /// (with --daemon that process is the keeper), and this run's share of a
@@ -102,22 +143,23 @@ fn flock(file: &fs::File, how: libc::c_int) -> io::Result<()> {
         if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
             return Ok(());
         }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
 
 /// A share of the sandbox behind `entry`, if it is a --daemon one: `None`
-/// in `Ok` when it isn't, `Err` when its daemon is already taking it down.
-fn share(entry: &Path) -> Result<Option<fs::File>, ()> {
+/// when it isn't.
+fn share(entry: &Path) -> Result<Option<fs::File>, GoingDown> {
     let Ok(file) = fs::File::open(users_file(entry)) else {
         return Ok(None);
     };
     match flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
         Ok(()) => Ok(Some(file)),
-        Err(_) => Err(()),
+        // its daemon holds the lock exclusively
+        Err(_) => Err(GoingDown),
     }
 }
 
@@ -133,10 +175,12 @@ impl Daemon {
     /// In the daemon: its own handle on the lock file, to wait for the
     /// runs with. The share inherited from the first run is that run's
     /// and is let go here.
-    pub fn into_watcher(self) -> Watcher {
-        let file = fs::File::open(&self.users)
-            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", self.users.display())));
-        Watcher { file }
+    pub fn into_watcher(self) -> Result<Watcher, JoinError> {
+        let file = fs::File::open(&self.users).map_err(|source| JoinError::Open {
+            path: self.users.clone(),
+            source,
+        })?;
+        Ok(Watcher { file })
     }
 }
 
@@ -225,23 +269,25 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn open(runtime: &Path, key: &str) -> Registry {
+    pub fn open(runtime: &Path, key: &str) -> Result<Registry, JoinError> {
         let dir = runtime.join("sandpad");
-        if let Err(e) = fs::create_dir(&dir) {
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                die(1, format!("cannot create {}: {e}", dir.display()));
+        if let Err(source) = fs::create_dir(&dir) {
+            if source.kind() != io::ErrorKind::AlreadyExists {
+                return Err(JoinError::CreateDir { path: dir, source });
             }
         }
         let path = dir.join(format!("{key}.lock"));
-        let lock = fs::File::create(&path)
-            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", path.display())));
-        // SAFETY: a valid fd; the lock goes with the file (closed at exec)
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
-        Registry {
+        let lock = fs::File::create(&path).map_err(|source| JoinError::Open {
+            path: path.clone(),
+            source,
+        })?;
+        // the lock goes with the file (closed at exec)
+        flock(&lock, libc::LOCK_EX).map_err(|source| JoinError::Lock { path, source })?;
+        Ok(Registry {
             dir,
             key: key.into(),
             _lock: lock,
-        }
+        })
     }
 
     /// The key's entries: path, pid, start time, what the sandbox has, its
@@ -249,9 +295,9 @@ impl Registry {
     fn entries(&self) -> Vec<(PathBuf, i32, u64, Provides, Vec<String>)> {
         let prefix = format!("{}-", self.key);
         let mut out = Vec::new();
-        for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             // "<key>-<what it has>"; not that entry's ".users" or ".log"
-            let name = e.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with(&prefix) || name.contains('.') {
                 continue;
             }
@@ -273,9 +319,9 @@ impl Registry {
                 Some((pid, start, Provides { app }, shape))
             };
             if let Some((pid, start, has, shape)) =
-                fs::read_to_string(e.path()).ok().and_then(parse)
+                fs::read_to_string(entry.path()).ok().and_then(parse)
             {
-                out.push((e.path(), pid, start, has, shape));
+                out.push((entry.path(), pid, start, has, shape));
             }
         }
         out
@@ -289,14 +335,14 @@ impl Registry {
     /// app is expected in a user namespace of its own (the -n un-rooting)
     /// and is waited for until it is. With `named` (-z: the name and this
     /// run's shaping options), a running sandbox shaped by other options
-    /// is not joined: the run stops, reporting the difference.
+    /// is not joined: the difference is the error.
     pub fn find(
         &self,
         nested: bool,
         needs: &Provides,
         named: Option<(&str, &[String])>,
         wait: Duration,
-    ) -> Option<Target> {
+    ) -> Result<Option<Target>, JoinError> {
         let deadline = Instant::now() + wait;
         loop {
             let mut starting = false;
@@ -306,28 +352,32 @@ impl Registry {
                 }
                 if starttime(pid) != Some(start) {
                     // gone, or the pid reused
-                    or_warn(
-                        format!("cannot remove {}", path.display()),
-                        absent_ok(fs::remove_file(path)),
-                    );
+                    if let Err(error) = absent_ok(fs::remove_file(&path)) {
+                        warn(format!("cannot remove {}: {error}", path.display()));
+                    }
                     continue;
                 }
                 if let Some((name, ours)) = named {
                     if shape != ours {
-                        die(1, mismatch(name, &shape, ours));
+                        return Err(JoinError::Mismatch {
+                            listing: mismatch(name, &shape, ours),
+                        });
                     }
                 }
-                let Ok(share) = share(&path) else {
-                    starting = true; // going down: gone soon
-                    continue;
+                let share = match share(&path) {
+                    Ok(share) => share,
+                    Err(GoingDown) => {
+                        starting = true; // gone soon
+                        continue;
+                    }
                 };
                 match target(pid, nested) {
-                    Some(app) => return Some(Target { app, share }),
+                    Some(app) => return Ok(Some(Target { app, share })),
                     None => starting = true,
                 }
             }
             if !starting || Instant::now() >= deadline {
-                return None;
+                return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -345,42 +395,46 @@ impl Registry {
     pub fn register(&mut self, pid: i32, has: &Provides, shape: &[String]) {
         let start = starttime(pid).unwrap_or(0);
         let app = has.app.as_deref().unwrap_or(Path::new("")).display();
-        or_warn(
-            "cannot record the sandbox, so later runs will not join it",
-            fs::write(
-                self.entry(has),
-                format!("{pid} {start} app={app}\n{}", shape.join("\0")),
-            ),
+        let recorded = fs::write(
+            self.entry(has),
+            format!("{pid} {start} app={app}\n{}", shape.join("\0")),
         );
+        if let Err(error) = recorded {
+            warn(format!(
+                "cannot record the sandbox, so later runs will not join it: {error}"
+            ));
+        }
     }
 
     /// A sandbox that is this run's alone to end: not a --daemon one,
     /// whatever one with the same entry was before.
     pub fn plain(&mut self, has: &Provides) {
         let users = users_file(&self.entry(has));
-        or_warn(
-            format!("cannot remove {}", users.display()),
-            absent_ok(fs::remove_file(&users)),
-        );
+        if let Err(error) = absent_ok(fs::remove_file(&users)) {
+            warn(format!("cannot remove {}: {error}", users.display()));
+        }
     }
 
     /// Prepare a --daemon sandbox with `has`: its lock file with the
     /// first run's share taken, and an empty log.
-    pub fn daemon(&mut self, has: &Provides) -> Daemon {
+    pub fn daemon(&mut self, has: &Provides) -> Result<Daemon, JoinError> {
         let entry = self.entry(has);
         let users = users_file(&entry);
-        let file = fs::File::create(&users)
-            .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", users.display())));
-        if let Err(e) = flock(&file, libc::LOCK_SH) {
-            die(1, format!("cannot lock {}: {e}", users.display()));
-        }
+        let file = fs::File::create(&users).map_err(|source| JoinError::Open {
+            path: users.clone(),
+            source,
+        })?;
+        flock(&file, libc::LOCK_SH).map_err(|source| JoinError::Lock {
+            path: users.clone(),
+            source,
+        })?;
         let mut log = entry.into_os_string();
         log.push(".log");
-        Daemon {
+        Ok(Daemon {
             users,
             _share: file,
             log: PathBuf::from(log),
-        }
+        })
     }
 }
 
@@ -477,7 +531,7 @@ fn run_detached(
     env: &[EnvEdit],
     chdir: Option<&Path>,
     caps: &[String],
-) -> i32 {
+) -> Result<i32, JoinError> {
     use std::io::{Read, Seek, Write};
     use std::os::fd::FromRawFd;
     /// where detach.c expects them
@@ -489,24 +543,26 @@ fn run_detached(
     // SAFETY: a fresh memfd, ours alone
     let minder = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if minder < 0 {
-        die(1, format!("memfd_create: {}", io::Error::last_os_error()));
+        return Err(JoinError::Memfd {
+            source: io::Error::last_os_error(),
+        });
     }
     // SAFETY: the descriptor just created
     let mut minder = unsafe { fs::File::from_raw_fd(minder) };
     minder
         .write_all(DETACH)
         .and_then(|_| minder.rewind())
-        .unwrap_or_else(|e| die(1, format!("writing the minder to memory: {e}")));
+        .map_err(|source| JoinError::WriteMinder { source })?;
     // how the minder says the command couldn't be started: closed without
     // a word once it has
-    let (mut said, say) = io::pipe().unwrap_or_else(|e| die(1, format!("pipe: {e}")));
-    if let Err(e) = enter(t.app) {
-        die(1, format!("cannot join the running sandbox: {e}"));
-    }
+    let (mut said, say) = io::pipe().map_err(|source| JoinError::Pipe { source })?;
+    enter(t.app)?;
     // SAFETY: the child only sets up its own process state, then execs
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        die(1, format!("fork: {}", io::Error::last_os_error()));
+        return Err(JoinError::Fork {
+            source: io::Error::last_os_error(),
+        });
     }
     if pid == 0 {
         drop(said);
@@ -521,8 +577,8 @@ fn run_detached(
         }
         let mut say = fs::File::from(std::os::fd::OwnedFd::from(say));
         let fail = |say: &mut fs::File, msg: String| -> ! {
-            if let Err(e) = say.write_all(msg.as_bytes()) {
-                eprintln!("sandpad: {msg} (and it could not be reported: {e})");
+            if let Err(error) = say.write_all(msg.as_bytes()) {
+                eprintln!("sandpad: {msg} (and it could not be reported: {error})");
             }
             // SAFETY: ending the forked child without running the parent's exit code
             unsafe { libc::_exit(127) }
@@ -531,7 +587,7 @@ fn run_detached(
             .read(true)
             .write(true)
             .open("/dev/null")
-            .unwrap_or_else(|e| fail(&mut say, format!("/dev/null: {e}")));
+            .unwrap_or_else(|error| fail(&mut say, format!("/dev/null: {error}")));
         // the descriptors to their places: first out of the way of those
         // places, whatever is there now going with the exec or right here
         let up = |fd: libc::c_int| -> libc::c_int {
@@ -578,14 +634,14 @@ fn run_detached(
     // SAFETY: reaping our own child, the one in between
     unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     let mut msg = String::new();
-    if let Err(e) = said.read_to_string(&mut msg) {
-        msg = format!("cannot tell whether the detached run started: {e}");
+    if let Err(error) = said.read_to_string(&mut msg) {
+        msg = format!("cannot tell whether the detached run started: {error}");
     }
     if msg.is_empty() {
-        0
+        Ok(0)
     } else {
-        eprintln!("sandpad: {msg}");
-        127
+        warn(msg);
+        Ok(DETACH_NOT_STARTED)
     }
 }
 
@@ -601,20 +657,20 @@ pub fn run(
     chdir: Option<&Path>,
     joining: Joining,
     caps: &[String],
-) -> i32 {
+) -> Result<i32, JoinError> {
     if joining == Joining::Detached {
         return run_detached(t, app, app_args, env, chdir, caps);
     }
     let new_session = joining != Joining::Interactive;
     let cwd = std::env::current_dir().ok();
-    if let Err(e) = enter(t.app) {
-        die(1, format!("cannot join the running sandbox: {e}"));
-    }
+    enter(t.app)?;
 
     // SAFETY: the child only sets up its own process state, then execs
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        die(1, format!("fork: {}", io::Error::last_os_error()));
+        return Err(JoinError::Fork {
+            source: io::Error::last_os_error(),
+        });
     }
     if pid == 0 {
         // SAFETY: plain syscalls on our own process
@@ -625,8 +681,8 @@ pub fn run(
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         }
         if !new_session {
-            if let Err(e) = crate::tty::foreground() {
-                eprintln!("sandpad: taking the terminal foreground group: {e}");
+            if let Err(error) = crate::tty::foreground() {
+                eprintln!("sandpad: taking the terminal foreground group: {error}");
                 // SAFETY: ending only the forked command child.
                 unsafe { libc::_exit(125) }
             }
@@ -644,24 +700,28 @@ pub fn run(
         if unsafe { libc::waitpid(pid, &mut status, 0) } >= 0 {
             break;
         }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return 1;
+        let source = io::Error::last_os_error();
+        if source.kind() != io::ErrorKind::Interrupted {
+            return Err(JoinError::Wait { source });
         }
     }
-    if libc::WIFEXITED(status) {
+    Ok(if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {
         128 + libc::WTERMSIG(status)
-    }
+    })
 }
 
 /// Enter the namespaces of `pid`, all at once (see above). The caller
 /// must be single-threaded; its later children are in the pid namespace.
-pub fn enter(pid: i32) -> Result<(), String> {
+pub fn enter(pid: i32) -> Result<(), EnterError> {
     // SAFETY: plain syscall
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
     if pidfd < 0 {
-        return Err(format!("pidfd_open: {}", io::Error::last_os_error()));
+        return Err(EnterError {
+            call: "pidfd_open",
+            source: io::Error::last_os_error(),
+        });
     }
     let mut flags = libc::CLONE_NEWUSER
         | libc::CLONE_NEWIPC
@@ -676,11 +736,14 @@ pub fn enter(pid: i32) -> Result<(), String> {
     }
     // SAFETY: a valid pidfd and flags
     let r = unsafe { libc::setns(pidfd, flags) };
-    let err = io::Error::last_os_error();
+    let source = io::Error::last_os_error();
     // SAFETY: closing the fd we opened
     unsafe { libc::close(pidfd) };
     if r < 0 {
-        return Err(format!("setns: {err}"));
+        return Err(EnterError {
+            call: "setns",
+            source,
+        });
     }
     Ok(())
 }

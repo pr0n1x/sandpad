@@ -319,6 +319,13 @@ capabilities dropped to the binary's file capabilities with
 `no_new_privs` set (`drop_caps`), then `exec`. The parent waits and
 returns the command's exit status.
 
+What keeps a run from joining is a `JoinError`: a registry file that
+cannot be opened or locked, a `-z` sandbox shaped by other options (the
+listing of the difference is the message), a `setns` or `fork` that
+fails. The child has no error to return once it exists: it prints on the
+stderr it inherited and ends with 125 or 127, which the parent returns
+as the command's status.
+
 ## The daemon (`-Z`)
 
 A plain sandbox belongs to its first app: bwrap's init exits when that app

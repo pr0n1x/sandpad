@@ -139,8 +139,11 @@ fn run_as_root(
             libc::dup2(stdio.stderr.as_raw_fd(), 2);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         }
-        if let Err(e) = crate::join::enter(sandbox_pid) {
-            eprintln!("sandpad: cannot enter the sandbox: {e}");
+        if let Err(error) = crate::join::enter(sandbox_pid) {
+            eprintln!(
+                "sandpad: cannot enter the sandbox: {}: {}",
+                error.call, error.source
+            );
             // SAFETY: ending the forked child without the parent's exit code
             unsafe { libc::_exit(125) }
         }
