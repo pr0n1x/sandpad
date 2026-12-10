@@ -5,7 +5,7 @@
 //! network.
 
 use crate::cli::Listen;
-use crate::util::{die, output, run as run_tool, warn};
+use crate::util::{die, or_warn, output, run as run_tool, warn};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -335,7 +335,10 @@ pub fn run(
     } = pipes;
     if let Some(net) = net {
         let mut w = fs::File::from(resolv.write);
-        let _ = writeln!(w, "nameserver {}", net.dns_fwd);
+        or_warn(
+            "cannot write the sandbox's resolv.conf",
+            writeln!(w, "nameserver {}", net.dns_fwd),
+        );
     } // closed: bwrap reads the data up to EOF
 
     let mut child = Command::new("bwrap")
@@ -430,19 +433,9 @@ pub fn run(
         // sockets, gated by that sysctl; /proc/sys/net follows the writer's
         // netns. Only gid 0 is mapped in the sandbox userns, so "0 0" is the
         // widest legal range
-        let _ = Command::new("nsenter")
-            .args([
-                "--preserve-credentials",
-                "-U",
-                "-n",
-                "-t",
-                &child_pid.to_string(),
-                "sh",
-                "-c",
-                "echo 0 0 > /proc/sys/net/ipv4/ping_group_range",
-            ])
-            .stderr(std::process::Stdio::null())
-            .status();
+        if !in_netns(&["sh", "-c", "echo 0 0 > /proc/sys/net/ipv4/ping_group_range"]) {
+            warn("cannot set net.ipv4.ping_group_range: ping will not work in the sandbox");
+        }
     }
     // --snap: no user namespaces beyond the one that un-roots the app,
     // which its wrapper is about to create. The limit is the sandbox
@@ -450,7 +443,7 @@ pub fn run(
     // un-rooted one; the app has no capabilities in the sandbox namespace
     // and can't gain any under no_new_privs, so it can't raise it back
     if let Some(limit) = userns_limit {
-        let _ = Command::new("nsenter")
+        let limited = Command::new("nsenter")
             .args([
                 "--preserve-credentials",
                 "-U",
@@ -461,7 +454,12 @@ pub fn run(
                 &format!("echo {limit} > /proc/sys/user/max_user_namespaces"),
             ])
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+            .is_ok_and(|s| s.success());
+        if !limited {
+            kill_all(&[child_pid, child.id() as i32]);
+            die(1, "--snap: cannot limit user namespaces in the sandbox");
+        }
     }
     let relay = if usb {
         crate::uevent::forward(child_pid)
@@ -474,7 +472,10 @@ pub fn run(
 
     let sandbox_ns = crate::unroot::namespace_of(child_pid);
     // network is up; release the app
-    let _ = fs::File::from(block.write).write_all(b"\n");
+    or_warn(
+        "cannot release the app",
+        fs::File::from(block.write).write_all(b"\n"),
+    );
     // the released app now creates its nested userns and waits for its map
     if unroot {
         crate::unroot::map_or_warn(child_pid, sandbox_ns.as_deref());

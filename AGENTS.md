@@ -61,6 +61,12 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   case is when a reader of only the current code would *obviously expect*
   the absent thing and needs to know its absence is deliberate. The same
   holds for the docs: no compatibility shims and no legacy notes.
+- **Never discard a result with `let _ = …`, in tests either.** Handle it:
+  `?`, `match`, `if let Err(error) = …` with a message, or explicit control
+  flow. A step the run goes on without says so (`util::or_warn`); a step it
+  cannot go on without ends it (`util::die`); a failure that is the
+  expected case is matched by its kind. Clippy enforces it
+  (`let_underscore_must_use`, `let_underscore_untyped`).
 - **`README.md` and `ARCHITECTURE.md` are source code.** A change to an
   option, its behaviour or its output updates the README in the same
   commit; a change to what happens inside updates ARCHITECTURE.md. The

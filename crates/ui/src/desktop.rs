@@ -329,8 +329,17 @@ pub fn write_entry(
     fs::write(&tmp, file.to_text())
         .and_then(|_| fs::rename(&tmp, &target))
         .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            failed(&format!("writing {}", target.display()), e)
+            let what = match fs::remove_file(&tmp) {
+                Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                    format!(
+                        "writing {} ({} is left: {left})",
+                        target.display(),
+                        tmp.display()
+                    )
+                }
+                _ => format!("writing {}", target.display()),
+            };
+            failed(&what, e)
         })?;
     if let Some(old) = replacing.filter(|old| *old != target) {
         fs::remove_file(old).map_err(|e| {
@@ -422,7 +431,14 @@ mod tests {
         let dir = home()
             .join("tmp/sandpad-tests")
             .join(format!("ui-write-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{}: {e}",
+                dir.display()
+            );
+        }
         let apps = dir.join("applications"); // created on the first save
         let file = DesktopFile::parse(SAMPLE);
         // a new launcher
@@ -450,7 +466,7 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["b.desktop", "c.desktop"]);
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

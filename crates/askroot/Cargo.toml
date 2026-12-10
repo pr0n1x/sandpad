@@ -24,3 +24,6 @@ path = "src/bin/dialog.rs"
 [dependencies]
 libc.workspace = true
 iced.workspace = true
+
+[lints]
+workspace = true

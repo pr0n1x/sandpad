@@ -30,3 +30,6 @@ clap = { version = "4.6", default-features = false, features = [
 ] }
 libc.workspace = true
 sandpad-askroot = { path = "../askroot", version = "0.3.0" }
+
+[lints]
+workspace = true

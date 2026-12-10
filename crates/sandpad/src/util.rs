@@ -21,6 +21,32 @@ pub fn warn(msg: impl AsRef<str>) {
     eprintln!("sandpad: {}", msg.as_ref());
 }
 
+/// A step the run goes on without: its failure is said, as `what: error`.
+pub fn or_warn(what: impl AsRef<str>, done: io::Result<()>) {
+    if let Err(e) = done {
+        warn(format!("{}: {e}", what.as_ref()));
+    }
+}
+
+/// A removal that found nothing to remove has done its job.
+pub fn absent_ok(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// A fresh scratch dir under ~/tmp/sandpad-tests, on a real filesystem.
+#[cfg(test)]
+pub fn scratch(name: &str) -> PathBuf {
+    let d = home()
+        .join("tmp/sandpad-tests")
+        .join(format!("{name}-{}", std::process::id()));
+    absent_ok(fs::remove_dir_all(&d)).unwrap();
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
 /// `realpath -e`: resolve everything; the path must exist.
 pub fn realpath_e(p: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(p)
@@ -286,15 +312,6 @@ pub fn memfd_bind_args(
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = home()
-            .join("tmp/sandpad-tests")
-            .join(format!("{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn absolute_normalizes_lexically() {
         assert_eq!(absolute(Path::new("/a/../b/./c")), PathBuf::from("/b/c"));
@@ -315,7 +332,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(realpath_m(&link.join("new")), real.join("new"));
         assert!(realpath_e(&d.join("missing")).is_err());
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -332,7 +349,7 @@ mod tests {
         assert!(has_mounts_under(Path::new("/")));
         let d = scratch("util-mounts");
         assert!(!has_mounts_under(&d));
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -351,6 +368,6 @@ mod tests {
         assert!(!has_xattr(&f, "user.test"));
         set_xattr(&f, "user.test", "0:0:100644").unwrap();
         assert!(has_xattr(&f, "user.test"));
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 }

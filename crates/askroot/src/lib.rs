@@ -588,9 +588,16 @@ fn handle(ctx: &Context, stream: UnixStream) {
     if let Reply::Error(e) = &reply {
         eprintln!("sandpad: askroot: {e}");
     }
-    // best effort: the shim may be gone already
-    let _ = (&stream).write_all(&reply.encode());
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let sent = (&stream)
+        .write_all(&reply.encode())
+        .and_then(|()| stream.shutdown(std::net::Shutdown::Both));
+    if let Err(e) = sent {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+        // a shim that is gone already has nobody waiting for the reply
+        if !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected) {
+            eprintln!("sandpad: askroot: the reply was not delivered: {e}");
+        }
+    }
 }
 
 fn receive(stream: &UnixStream) -> io::Result<(Request, Stdio)> {
@@ -986,7 +993,7 @@ mod tests {
         assert_eq!(find_helper("x", &dirs), Some(b.join("x")));
         assert_eq!(find_helper("y", &dirs), Some(b.join("y")));
         assert_eq!(find_helper("z", &dirs), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -994,7 +1001,14 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
             .join("tmp/sandpad-tests")
             .join(format!("askroot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{}: {e}",
+                dir.display()
+            );
+        }
         std::fs::create_dir_all(&dir).unwrap();
         let dialog = dir.join("dialog");
         std::fs::write(&dialog, "#!/bin/sh\ncat > \"$0.prompt\"; echo approve\n").unwrap();
@@ -1038,6 +1052,6 @@ mod tests {
         assert_eq!(request(&sock, &none).unwrap(), Reply::Exited(0));
         std::fs::write(&dialog, "#!/bin/sh\necho deny\n").unwrap();
         assert_eq!(request(&sock, &req).unwrap(), Reply::Denied);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

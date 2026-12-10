@@ -279,9 +279,14 @@ impl SandpadUi {
         match Self::write_draft(d, cx) {
             Ok(path) => {
                 // menus that cache MIME handlers; the desktop sees the file itself
-                let _ = std::process::Command::new("update-desktop-database")
+                match std::process::Command::new("update-desktop-database")
                     .arg(desktop::user_applications_dir())
-                    .status();
+                    .status()
+                {
+                    Ok(done) if done.success() => {}
+                    Ok(done) => eprintln!("sandpad-ui: update-desktop-database: {done}"),
+                    Err(e) => eprintln!("sandpad-ui: update-desktop-database: {e}"),
+                }
                 self.entries = desktop::sandboxed_entries();
                 match self.entries.iter().position(|e| e.path == path) {
                     Some(ix) => self.select(ix, window, cx),
@@ -370,12 +375,16 @@ impl SandpadUi {
                 }
             };
             if let Err(why) = end {
-                let _ = this.update_in(cx, |_, window, cx| {
+                let shown = this.update_in(cx, |_, window, cx| {
                     window.push_notification(
-                        Notification::error(why).title(format!("{name}: failed")),
+                        Notification::error(why.clone()).title(format!("{name}: failed")),
                         cx,
                     );
                 });
+                // the window is closed: the terminal is what is left to say it in
+                if shown.is_err() {
+                    eprintln!("sandpad-ui: {name}: failed: {why}");
+                }
             }
         })
         .detach();

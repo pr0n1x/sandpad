@@ -88,6 +88,7 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
         }
     };
     let mut buf = vec![0u8; 64 * 1024];
+    let mut said = false;
     loop {
         // SAFETY: a valid socket and buffer
         let n = unsafe { libc::recv(host.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -102,7 +103,12 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
             return 0;
         }
         // nobody listening inside is not an error
-        let _ = send_group(&inner, &buf[..n as usize], UDEV_GROUP);
+        if let Err(e) = send_group(&inner, &buf[..n as usize], UDEV_GROUP) {
+            if e.kind() != io::ErrorKind::ConnectionRefused && !said {
+                warn(format!("cannot relay a device event into the sandbox: {e}"));
+                said = true;
+            }
+        }
     }
 }
 

@@ -3,8 +3,8 @@
 //! writable upper layers of the system, once a `--root` run created them.
 
 use crate::util::{
-    die, exists, gid, has_mounts_under, has_xattr, is_mountpoint, mounts_under, realpath_m, run,
-    set_xattr, uid,
+    absent_ok, die, exists, gid, has_mounts_under, has_xattr, is_mountpoint, mounts_under, or_warn,
+    realpath_m, run, set_xattr, uid, warn,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -102,15 +102,19 @@ fn make_removable(dir: &Path) {
     if !meta.is_dir() {
         return;
     }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(meta.mode() | 0o700));
+    let opened = |p: &Path, mode: u32| {
+        or_warn(
+            format!("cannot make {} removable", p.display()),
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)),
+        );
+    };
+    opened(dir, meta.mode() | 0o700);
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => make_removable(&p),
-                Ok(m) if m.is_file() => {
-                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m.mode() | 0o600));
-                }
+                Ok(m) if m.is_file() => opened(&p, m.mode() | 0o600),
                 _ => {}
             }
         }
@@ -180,7 +184,10 @@ impl LayerLock {
 
     /// Set up: let others start and stop. Still a user.
     fn setup_done(&self) {
-        let _ = self.set(SETUP, libc::F_UNLCK, true);
+        or_warn(
+            "cannot release the box's setup lock",
+            self.set(SETUP, libc::F_UNLCK, true),
+        );
     }
 
     /// Is this the only sandbox on the box? Yes leaves byte 1 write-locked:
@@ -321,13 +328,15 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Layer {
         let host = Path::new("/").join(f);
         let shadow = b.path.join(f);
         if host.exists() && fs::File::open(&host).is_err() && !shadow.exists() {
-            if let Some(parent) = shadow.parent() {
-                let _ = fs::create_dir_all(parent);
+            let made = match shadow.parent() {
+                Some(parent) => fs::create_dir_all(parent),
+                None => Ok(()),
             }
-            let _ = fs::File::create(&shadow);
+            .and_then(|()| fs::File::create(&shadow).map(drop));
+            or_warn(format!("cannot shadow /{f} in the box"), made);
         }
     }
-    let _ = fs::create_dir_all(b.path.join(".work"));
+    work_dir(b);
     forget_old_rootshim(b);
     if !is_mountpoint(&b.path.join(".mnt/user/var"))
         && !is_mountpoint(&b.path.join(".mnt/root/var"))
@@ -398,25 +407,58 @@ fn forget_old_rootshim(b: &BoxDir) {
     if has_mounts_under(&b.path.join(".mnt")) {
         return;
     }
-    let _ = fs::remove_file(b.path.join(".work/rootshim.so"));
+    let forget = |p: &Path| {
+        or_warn(
+            format!("cannot remove {}", p.display()),
+            absent_ok(fs::remove_file(p)),
+        );
+    };
+    forget(&b.path.join(".work/rootshim.so"));
     let placeholder = b.path.join("usr/lib").join(ROOTSHIM_NAME);
     if fs::symlink_metadata(&placeholder)
         .map(|m| m.is_file() && m.len() == 0)
         .unwrap_or(false)
     {
-        let _ = fs::remove_file(&placeholder);
+        forget(&placeholder);
     }
 }
 
 /// Before a plain mount: label everything unrecorded root's, real mode kept.
 /// A stamp keeps the pass to what changed since the last one.
 fn mark_root(b: &BoxDir) {
-    let _ = fs::create_dir_all(b.path.join(".work"));
+    work_dir(b);
     let stamp = b.path.join(".work/marked");
     let since = fs::metadata(&stamp)
         .ok()
         .map(|m| (m.mtime(), m.mtime_nsec()));
-    fn walk(dir: &Path, since: Option<(i64, i64)>) {
+    /// The files that could not be labelled: how many, and the first.
+    #[derive(Default)]
+    struct Unlabelled {
+        count: usize,
+        first: Option<(PathBuf, io::Error)>,
+    }
+    impl Unlabelled {
+        fn label(&mut self, p: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let value = format!("0:0:{mode:o}");
+            let labelled = set_xattr(p, OWNER_XATTR, &value).or_else(|e| {
+                // a user xattr takes write access to the file itself: lend
+                // it to a read-only one for the moment of the labelling
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(e);
+                }
+                let real = mode & 0o7777;
+                fs::set_permissions(p, fs::Permissions::from_mode(real | 0o200))?;
+                let set = set_xattr(p, OWNER_XATTR, &value);
+                fs::set_permissions(p, fs::Permissions::from_mode(real)).and(set)
+            });
+            if let Err(e) = labelled {
+                self.count += 1;
+                self.first.get_or_insert_with(|| (p.to_path_buf(), e));
+            }
+        }
+    }
+    fn walk(dir: &Path, since: Option<(i64, i64)>, unlabelled: &mut Unlabelled) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -426,7 +468,7 @@ fn mark_root(b: &BoxDir) {
                 continue;
             };
             if m.is_dir() {
-                walk(&p, since);
+                walk(&p, since, unlabelled);
             }
             if !(m.is_dir() || m.is_file()) {
                 continue;
@@ -437,10 +479,11 @@ fn mark_root(b: &BoxDir) {
                 }
             }
             if !has_xattr(&p, OWNER_XATTR) {
-                let _ = set_xattr(&p, OWNER_XATTR, &format!("0:0:{:o}", m.mode()));
+                unlabelled.label(&p, m.mode());
             }
         }
     }
+    let mut unlabelled = Unlabelled::default();
     for d in LAYERED {
         let top = b.path.join(d);
         if let Ok(m) = fs::symlink_metadata(&top) {
@@ -448,12 +491,33 @@ fn mark_root(b: &BoxDir) {
                 .map(|(s, sn)| (m.ctime(), m.ctime_nsec()) > (s, sn))
                 .unwrap_or(true);
             if fresh && !has_xattr(&top, OWNER_XATTR) {
-                let _ = set_xattr(&top, OWNER_XATTR, &format!("0:0:{:o}", m.mode()));
+                unlabelled.label(&top, m.mode());
             }
         }
-        walk(&top, since);
+        walk(&top, since, &mut unlabelled);
     }
-    let _ = fs::File::create(&stamp);
+    // the stamp says "all labelled up to here": the next run comes back to
+    // what this one could not label
+    match unlabelled.first {
+        Some((path, e)) => warn(format!(
+            "{} of the box's system files could not be labelled root's, the first {}: {e}",
+            unlabelled.count,
+            path.display()
+        )),
+        None => or_warn(
+            format!("cannot write {}", stamp.display()),
+            fs::File::create(&stamp).map(drop),
+        ),
+    }
+}
+
+/// The box's `.work/`, where its layers keep their own files.
+fn work_dir(b: &BoxDir) {
+    let work = b.path.join(".work");
+    or_warn(
+        format!("cannot create {}", work.display()),
+        fs::create_dir_all(&work),
+    );
 }
 
 /// dpkg's status is one file, so the first dpkg run in the box copies the
@@ -480,9 +544,11 @@ fn rebuild_dpkg_status(b: &BoxDir) {
         })
         .unwrap_or_default();
     let tmp = db.join("status.tmp");
-    if fs::write(&tmp, merge_status(&host_status, &box_status, &box_pkgs)).is_ok() {
-        let _ = fs::rename(&tmp, db.join("status"));
-    }
+    or_warn(
+        "cannot update the box's dpkg status",
+        fs::write(&tmp, merge_status(&host_status, &box_status, &box_pkgs))
+            .and_then(|()| fs::rename(&tmp, db.join("status"))),
+    );
 }
 
 /// The host's status with the box's paragraphs for `box_pkgs` replacing the
@@ -547,14 +613,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = crate::util::home()
-            .join("tmp/sandpad-tests")
-            .join(format!("{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::util::scratch;
 
     #[test]
     fn box_naming() {
@@ -577,7 +636,7 @@ mod tests {
                 .join(home.strip_prefix("/").unwrap_or(&home))
         );
         assert!(b.home.is_dir());
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -602,7 +661,7 @@ mod tests {
         assert!(!has_layer(&b));
         assert!(!b.path.join(".work").exists());
         assert_eq!(fs::read_to_string(b.home.join("keep")).unwrap(), "k");
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -640,7 +699,7 @@ mod tests {
         assert!(!b.path.join(".work/rootshim.so").exists());
         assert!(!b.path.join("usr/lib/sandpad-rootshim.so").exists());
         assert!(b.path.join("usr/lib/other").is_file());
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -654,6 +713,9 @@ mod tests {
         let installed = b.path.join("usr/bin/tool");
         fs::write(&installed, "x").unwrap();
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        let read_only = b.path.join("usr/bin/fixed");
+        fs::write(&read_only, "z").unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o444)).unwrap();
         let apps_own = b.path.join("usr/bin/mine");
         fs::write(&apps_own, "y").unwrap();
         set_xattr(&apps_own, OWNER_XATTR, "1000:1000:100644").unwrap();
@@ -681,8 +743,14 @@ mod tests {
             )
         );
         assert_eq!(rec(&apps_own), "1000:1000:100644"); // untouched
+        assert_eq!(rec(&read_only), "0:0:100444");
+        assert_eq!(
+            fs::metadata(&read_only).unwrap().mode() & 0o7777,
+            0o444,
+            "still read-only"
+        );
         assert!(b.path.join(".work/marked").exists());
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

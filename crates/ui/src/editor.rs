@@ -904,7 +904,7 @@ fn icon_preview(name: &str, cx: &App) -> Div {
 }
 
 impl Draft {
-    pub fn render(&self, window: &mut Window, cx: &mut Context<SandpadUi>) -> impl IntoElement {
+    pub fn render(&self, _window: &mut Window, cx: &mut Context<SandpadUi>) -> impl IntoElement {
         let launch = self.launch(&[], cx);
         let exec = launch.to_exec();
         let file_text = self.desktop_file(cx).to_text();
@@ -1445,7 +1445,6 @@ impl Draft {
                     ),
             );
 
-        let _ = window;
         v_flex()
             .size_full()
             .child(

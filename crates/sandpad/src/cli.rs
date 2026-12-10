@@ -32,7 +32,10 @@ impl CliError {
     pub fn report(&self) {
         match self {
             CliError::Arguments(error) => {
-                let _ = error.print();
+                // clap picks the stream: stdout for --help, stderr for a mistake
+                if let Err(e) = error.print() {
+                    eprintln!("sandpad: {e}");
+                }
             }
             CliError::BindNotFound { dir } => eprintln!("sandpad: bind dir not found: {dir}"),
         }
@@ -701,15 +704,7 @@ mod tests {
         parse(args.iter().map(|s| s.to_string()).collect()).expect_err("fails")
     }
 
-    /// a scratch dir under ~/tmp/sandpad-tests, on a real filesystem
-    fn scratch(name: &str) -> PathBuf {
-        let d = crate::util::home()
-            .join("tmp/sandpad-tests")
-            .join(format!("{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::util::scratch;
 
     #[test]
     fn options_and_app() {
@@ -1046,7 +1041,7 @@ mod tests {
         assert_eq!(o.start_dir(), Some(real.canonicalize().unwrap()));
         let o = parse_ok(&["-c", &format!("{}/missing/../gone", d.display()), "app"]);
         assert_eq!(o.start_dir(), Some(d.canonicalize().unwrap().join("gone")));
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

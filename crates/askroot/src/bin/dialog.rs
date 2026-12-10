@@ -193,14 +193,21 @@ mod tests {
         }
     }
 
+    /// The task `update` returns is the runtime's to run; a test reads the
+    /// state the message left.
+    fn send(dialog: &mut Dialog, message: Message) {
+        drop(update(dialog, message));
+    }
+
+    fn press_key(dialog: &mut Dialog, named: Named) {
+        send(dialog, keyboard_message(press(Key::Named(named))).unwrap());
+    }
+
     #[test]
     fn keyboard_navigation_activates_the_highlighted_choice() {
         let mut dialog = Dialog::new(Prompt::default());
         assert_eq!(dialog.focused, Choice::Deny);
-        let _ = update(
-            &mut dialog,
-            keyboard_message(press(Key::Named(Named::Enter))).unwrap(),
-        );
+        press_key(&mut dialog, Named::Enter);
         assert!(!APPROVED.load(Ordering::SeqCst));
         for key in [
             Named::ArrowLeft,
@@ -209,32 +216,17 @@ mod tests {
             Named::ArrowDown,
             Named::Tab,
         ] {
-            let _ = update(
-                &mut dialog,
-                keyboard_message(press(Key::Named(key))).unwrap(),
-            );
+            press_key(&mut dialog, key);
             assert_eq!(dialog.focused, Choice::Approve);
-            let _ = update(
-                &mut dialog,
-                keyboard_message(press(Key::Named(Named::Space))).unwrap(),
-            );
+            press_key(&mut dialog, Named::Space);
             assert!(APPROVED.load(Ordering::SeqCst));
-            let _ = update(
-                &mut dialog,
-                keyboard_message(press(Key::Named(key))).unwrap(),
-            );
+            press_key(&mut dialog, key);
             assert_eq!(dialog.focused, Choice::Deny);
-            let _ = update(
-                &mut dialog,
-                keyboard_message(press(Key::Named(Named::Enter))).unwrap(),
-            );
+            press_key(&mut dialog, Named::Enter);
             assert!(!APPROVED.load(Ordering::SeqCst));
         }
-        let _ = update(&mut dialog, Message::Answer(true));
-        let _ = update(
-            &mut dialog,
-            keyboard_message(press(Key::Named(Named::Escape))).unwrap(),
-        );
+        send(&mut dialog, Message::Answer(true));
+        press_key(&mut dialog, Named::Escape);
         assert!(!APPROVED.load(Ordering::SeqCst));
         let mut repeated = press(Key::Named(Named::Enter));
         if let keyboard::Event::KeyPressed { repeat, .. } = &mut repeated {

@@ -884,15 +884,25 @@ impl Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.layer.take();
+        let removed = |p: &Path, done: std::io::Result<()>| {
+            util::or_warn(
+                format!("cannot remove {}", p.display()),
+                util::absent_ok(done),
+            );
+        };
         for f in &self.files {
-            let _ = fs::remove_file(f);
+            removed(f, fs::remove_file(f));
         }
         for p in &self.ro_file_mountpoint {
-            let _ = match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => fs::remove_dir(p),
-                Ok(m) if m.is_file() && m.len() == 0 => fs::remove_file(p),
-                _ => Ok(()),
-            };
+            match fs::symlink_metadata(p) {
+                // a directory that has something in it by now stays
+                Ok(m) if m.is_dir() => match fs::remove_dir(p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    done => removed(p, done),
+                },
+                Ok(m) if m.is_file() && m.len() == 0 => removed(p, fs::remove_file(p)),
+                _ => {}
+            }
         }
     }
 }

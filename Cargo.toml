@@ -14,6 +14,12 @@ libc = "0.2"
 iced = "0.14"
 gpui-kit = "0.9.1"
 
+# A result is handled, never dropped: `let _ = …` is not written, in tests
+# either.
+[workspace.lints.clippy]
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+
 [profile.release]
 strip = true
 lto = true

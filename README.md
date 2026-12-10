@@ -105,6 +105,7 @@ on `PATH`. Nothing else needs them.
   app's un-rooting (see `-n`), so there the same ban is the sysctl
   `user.max_user_namespaces`, set from outside before the app starts: to
   1, the one namespace that un-roots the app, or to 0 under `--root`.
+  A run whose limit cannot be set ends there, before the app starts.
   All of this is what `--snap` stands for, and an app under `/snap` turns
   it on by itself. It shapes the sandbox, so it counts when runs join (see
   below): to run another program next to a snap, a shell say, give that

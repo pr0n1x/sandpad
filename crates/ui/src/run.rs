@@ -96,7 +96,9 @@ impl Started {
             .seek(SeekFrom::Start(len.saturating_sub(TAIL)))
             .is_ok()
         {
-            let _ = self.log.read_to_end(&mut bytes);
+            if let Err(e) = self.log.read_to_end(&mut bytes) {
+                return format!("(its output could not be read: {e})");
+            }
         }
         let text = String::from_utf8_lossy(&bytes);
         let text = text.trim();

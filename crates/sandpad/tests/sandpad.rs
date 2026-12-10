@@ -42,7 +42,14 @@ impl Scratch {
         let dir = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
             .join("tmp/sandpad-tests")
             .join(format!("it-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{}: {e}",
+                dir.display()
+            );
+        }
         fs::create_dir_all(dir.join("home")).unwrap();
         fs::create_dir_all(dir.join("run")).unwrap();
         fs::write(dir.join("run/wayland-0"), "").unwrap();
@@ -105,7 +112,9 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         // keep the evidence when the test failed
         if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.dir);
+            if let Err(e) = fs::remove_dir_all(&self.dir) {
+                eprintln!("left behind {}: {e}", self.dir.display());
+            }
         }
     }
 }
@@ -1471,8 +1480,9 @@ impl Drop for Pty {
             if group > 0 && group != unsafe { libc::getpgrp() } {
                 unsafe { libc::kill(-group, libc::SIGKILL) };
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if let Err(e) = self.child.kill().and_then(|()| self.child.wait()) {
+                eprintln!("the terminal's child is left running: {e}");
+            }
         }
     }
 }

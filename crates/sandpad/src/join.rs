@@ -48,7 +48,7 @@
 //! helpers print goes to `<entry>.log`.
 
 use crate::cli::Joining;
-use crate::util::{die, warn};
+use crate::util::{absent_ok, die, or_warn, warn};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -227,7 +227,11 @@ pub struct Registry {
 impl Registry {
     pub fn open(runtime: &Path, key: &str) -> Registry {
         let dir = runtime.join("sandpad");
-        let _ = fs::create_dir(&dir);
+        if let Err(e) = fs::create_dir(&dir) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                die(1, format!("cannot create {}: {e}", dir.display()));
+            }
+        }
         let path = dir.join(format!("{key}.lock"));
         let lock = fs::File::create(&path)
             .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", path.display())));
@@ -301,7 +305,11 @@ impl Registry {
                     continue;
                 }
                 if starttime(pid) != Some(start) {
-                    let _ = fs::remove_file(path); // gone, or the pid reused
+                    // gone, or the pid reused
+                    or_warn(
+                        format!("cannot remove {}", path.display()),
+                        absent_ok(fs::remove_file(path)),
+                    );
                     continue;
                 }
                 if let Some((name, ours)) = named {
@@ -337,16 +345,23 @@ impl Registry {
     pub fn register(&mut self, pid: i32, has: &Provides, shape: &[String]) {
         let start = starttime(pid).unwrap_or(0);
         let app = has.app.as_deref().unwrap_or(Path::new("")).display();
-        let _ = fs::write(
-            self.entry(has),
-            format!("{pid} {start} app={app}\n{}", shape.join("\0")),
+        or_warn(
+            "cannot record the sandbox, so later runs will not join it",
+            fs::write(
+                self.entry(has),
+                format!("{pid} {start} app={app}\n{}", shape.join("\0")),
+            ),
         );
     }
 
     /// A sandbox that is this run's alone to end: not a --daemon one,
     /// whatever one with the same entry was before.
     pub fn plain(&mut self, has: &Provides) {
-        let _ = fs::remove_file(users_file(&self.entry(has)));
+        let users = users_file(&self.entry(has));
+        or_warn(
+            format!("cannot remove {}", users.display()),
+            absent_ok(fs::remove_file(&users)),
+        );
     }
 
     /// Prepare a --daemon sandbox with `has`: its lock file with the
@@ -506,7 +521,9 @@ fn run_detached(
         }
         let mut say = fs::File::from(std::os::fd::OwnedFd::from(say));
         let fail = |say: &mut fs::File, msg: String| -> ! {
-            let _ = say.write_all(msg.as_bytes());
+            if let Err(e) = say.write_all(msg.as_bytes()) {
+                eprintln!("sandpad: {msg} (and it could not be reported: {e})");
+            }
             // SAFETY: ending the forked child without running the parent's exit code
             unsafe { libc::_exit(127) }
         };
@@ -561,7 +578,9 @@ fn run_detached(
     // SAFETY: reaping our own child, the one in between
     unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     let mut msg = String::new();
-    let _ = said.read_to_string(&mut msg);
+    if let Err(e) = said.read_to_string(&mut msg) {
+        msg = format!("cannot tell whether the detached run started: {e}");
+    }
     if msg.is_empty() {
         0
     } else {
