@@ -51,7 +51,21 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   review log is append-only and read by entry — `just reviews <change>`
   lists it, `just review <change> <id>...` prints the ones named.
 
+### Rust skills
+
+The Rust conventions that apply only to one kind of work are skills, loaded
+when that work starts. **Load the matching skill before writing the code**,
+not after a review points at it:
+
+| Skill | Load it before |
+|---|---|
+| `rust-code-style` | writing or reviewing any Rust in this workspace: layout, constants, comments, signatures, names |
+| `rust-errors` | defining an error type, adding a fallible function, wrapping, printing or ignoring an error, ending the process |
+| `rust-testing` | adding or moving a test, or deciding what is worth one |
+
 ## Code & architecture
+
+These hold for every line of Rust, with no skill loaded:
 
 - rustfmt + clippy clean; comments only for the non-obvious *why*.
 - **Never comment about a removed or redesigned implementation.** When a
@@ -63,10 +77,16 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   holds for the docs: no compatibility shims and no legacy notes.
 - **Never discard a result with `let _ = …`, in tests either.** Handle it:
   `?`, `match`, `if let Err(error) = …` with a message, or explicit control
-  flow. A step the run goes on without says so (`util::or_warn`); a step it
-  cannot go on without ends it (`util::die`); a failure that is the
-  expected case is matched by its kind. Clippy enforces it
-  (`let_underscore_must_use`, `let_underscore_untyped`).
+  flow; a failure that is the expected case is matched by its kind. Clippy
+  enforces it (`let_underscore_must_use`, `let_underscore_untyped`).
+- **`thiserror` in libraries, `eyre` in `main`** (`rust-errors`). A
+  function that can fail returns a typed error; a variant takes a lower
+  error with `#[from]` or, when it carries a fact of its own, is built
+  with `map_err`. No `context` method.
+- **Nothing outside `main` ends the process**, a forked child before its
+  `exec` excepted.
+- **Every binary MUST die promptly on SIGINT/SIGTERM, whatever it is
+  doing** — needing SIGKILL is a BUG.
 - **`README.md` and `ARCHITECTURE.md` are source code.** A change to an
   option, its behaviour or its output updates the README in the same
   commit; a change to what happens inside updates ARCHITECTURE.md. The

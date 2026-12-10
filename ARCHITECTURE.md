@@ -7,6 +7,7 @@ the options do; this file says how.
 - [The model in one page](#the-model-in-one-page)
 - [Source layout](#source-layout)
 - [Life of a run](#life-of-a-run)
+- [How a run fails](#how-a-run-fails)
 - [Process trees](#process-trees)
 - [Namespaces and uids](#namespaces-and-uids)
 - [Joining a running sandbox](#joining-a-running-sandbox)
@@ -129,6 +130,40 @@ under a libexec directory, or on `PATH`.
 8. **Clean up** (`Cleanup` and `LayerLock` drop): unmount layers if this was
    the last sandbox on the box, remove the `-p root` socket and stray
    mountpoints.
+
+## How a run fails
+
+A failure travels up as a value. Each module boundary has one error enum
+— `CliError`, `BoxError` (`boxdir`, `owned`, `unroot`), `JoinError`,
+`NetError` (`net`, `uevent`, `tty`), `AskError` in `sandpad-askroot` — and
+a function that can fail returns its module's. `run()` returns
+`Result<ExitCode, RunError>`, where `RunError` holds the failures of
+`run()` itself and each module's error.
+
+`main` is the one place that prints a failure and ends the process: the
+chain on one line, `sandpad: <what was being done>: <cause>`, then the
+exit status — clap's for a usage error, 1 for any other failure. The
+app's own status, and 127 for a detached run that did not start, are
+values `run()` returns, not errors.
+
+Because nothing below `main` exits, the guards of a run — `Cleanup`, the
+`LayerLock` inside it, `tty::Terminal`, the processes `net::run` started
+— drop on every way out of `run()`: a run that fails halfway releases the
+box's layers, removes its own files, stops what it started and hands the
+terminal back.
+
+Two things are not errors that travel:
+
+- **A step the run goes on without** — recording the sandbox for later
+  runs, the sandbox's `resolv.conf`, the box's dpkg status. The function
+  that decides so prints one `sandpad: …` line (`util::warn`) and
+  continues.
+- **A forked child before its `exec`.** It cannot return into its
+  parent's stack: it writes its failure to the pipe it was given and
+  calls `_exit`; the parent reads the pipe and makes an error of it.
+
+What each of these promises a user is `openspec/specs/failure-reporting`;
+which modules are converted to this shape is [PLAN.md](./PLAN.md).
 
 ## Process trees
 
