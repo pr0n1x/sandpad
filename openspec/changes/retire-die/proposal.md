@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 5, the last. Once the six children before it
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 5, the last. Once the six children before it
 have landed, `util::die` has callers only in `util.rs` itself, and
 `util::or_warn` none. While they exist, the next change can call them.
 

@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 4. `net` runs the sandbox when `-n` or a helper
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 4. `net` runs the sandbox when `-n` or a helper
 needs to act between `bwrap` starting and the app starting. It calls
 `die` nine times; four of them first kill the processes it started
 (`kill_all`), by hand, because nothing unwinds. `uevent` and `tty` sit on

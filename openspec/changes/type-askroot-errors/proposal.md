@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 2, in a crate of its own. The `sandpad-askroot`
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 2, in a crate of its own. The `sandpad-askroot`
 library returns `Result<_, String>` from its parsers and its dialog and
 `io::Result` from its socket code; its two binaries and the launcher's
 `askroot` module each decide what to print. The launcher's module also

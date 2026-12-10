@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 3. `join` — the registry of running sandboxes
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 3. `join` — the registry of running sandboxes
 and the entry into one — calls `die` 13 times and writes its own
 `eprintln` lines in four places. It is the module with the most forked
 children, and the one whose failures a second run of the same launcher

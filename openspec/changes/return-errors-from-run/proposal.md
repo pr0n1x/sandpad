@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 1: the edge every later child returns into.
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 1: the edge every later child returns into.
 `sandpad::run()` returns nothing and ends the process from inside — two
 exits for a usage error, two at the end of a run, and 12 `die` calls of
 its own in `lib.rs`. While it does, no module below it has a caller to

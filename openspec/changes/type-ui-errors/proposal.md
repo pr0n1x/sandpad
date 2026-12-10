@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 2, in a crate of its own. `sandpad-ui` builds
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 2, in a crate of its own. `sandpad-ui` builds
 each failure as a `String` at the point it happens — in `desktop`, `run`,
 `icon` and the editor — and shows it in a notification. Nothing can tell
 a name clash from a write failure, and four early exits in `main` print

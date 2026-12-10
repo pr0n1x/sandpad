@@ -2,7 +2,7 @@
 
 ## Why
 
-Child of [design-typed-errors](../design-typed-errors/), wave 2, after `return-errors-from-run`. The modules
+Child of [design-typed-errors](../archive/2026-12-10-design-typed-errors/), wave 2, after `return-errors-from-run`. The modules
 that prepare a box — `boxdir`, `owned`, `unroot` — call `die` 11 times.
 Eight of those are in `boxdir`, where the `LayerLock` a failed setup
 holds is then never dropped: the process exits and leaves the layers it
