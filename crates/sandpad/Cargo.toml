@@ -10,10 +10,23 @@ readme = "../../README.md"
 keywords = ["sandbox", "bubblewrap", "bwrap", "isolation", "linux"]
 categories = ["command-line-utilities", "os::linux-apis"]
 
+[lib]
+name = "sandpad"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sandpad"
 path = "src/main.rs"
 
 [dependencies]
+# no "color": plain help needs none of the terminal-styling crates
+clap = { version = "4.6", default-features = false, features = [
+    "derive",
+    "std",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
 libc.workspace = true
 sandpad-askroot = { path = "../askroot", version = "0.2.0" }

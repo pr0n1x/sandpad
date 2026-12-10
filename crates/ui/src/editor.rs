@@ -18,13 +18,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::desktop::{DesktopFile, Entry, MAIN};
-use crate::exec::{
-    self, listen_mode, listen_specs, Bind, BindKind, BoxChoice, Joining, Launch, SandpadOpts,
-    FIELD_CODES,
-};
+use crate::exec::{self, listen_mode, listen_specs, Launch, FIELD_CODES};
 use crate::icon;
 use crate::rules::{self, Family};
 use crate::SandpadUi;
+use sandpad::cli::{BindArg, BindKind, Cli, Joining, Permission};
 
 type Choice = Entity<SelectState<Vec<SharedString>>>;
 
@@ -138,7 +136,7 @@ pub struct Draft {
     pub box_name: Entity<InputState>,
     pub net: bool,
     pub iface: Choice,
-    /// further -nIFACE: interfaces whose own routes are reachable as well
+    /// further -n=IFACE: interfaces whose own routes are reachable as well
     pub via: Vec<Choice>,
     pub ipv6: bool,
     pub daemon: bool,
@@ -400,8 +398,8 @@ impl Draft {
         state.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
-    fn apply_opts(&mut self, o: &SandpadOpts, window: &mut Window, cx: &mut Context<SandpadUi>) {
-        self.joining = o.joining;
+    fn apply_opts(&mut self, o: &Cli, window: &mut Window, cx: &mut Context<SandpadUi>) {
+        self.joining = o.joining();
         self.separate = o.separate;
         self.set_text(
             &self.zygote.clone(),
@@ -410,40 +408,39 @@ impl Draft {
             cx,
         );
         match &o.box_ {
-            BoxChoice::Default => self.box_mode = 0,
-            BoxChoice::Named(n) => {
+            None => self.box_mode = 0,
+            Some(n) => {
                 self.box_mode = 1;
                 self.set_text(&self.box_name.clone(), n, window, cx);
             }
         }
-        self.net = o.net;
-        let saved: Vec<&str> = o.out_if.iter().map(String::as_str).collect();
+        self.net = o.net();
+        let saved: Vec<&str> = o.out_if().into_iter().collect();
         let ifaces = interfaces(&saved);
         let ix = o
-            .out_if
-            .as_ref()
+            .out_if()
             .and_then(|i| ifaces.iter().position(|n| n.as_ref() == i))
             .unwrap_or(0);
         self.iface = choice(window, cx, ifaces, ix);
         self.via = o
-            .via_ifs
+            .via_ifs()
             .iter()
             .map(|i| via_choice(Some(i), &[], window, cx))
             .collect();
         self.ipv6 = o.ipv6;
-        let (mode, ports) = listen_mode(&o.listen);
+        let (mode, ports) = listen_mode(&o.listen());
         self.listen_mode = mode;
         self.set_text(&self.listen_ports.clone(), &ports.join(" "), window, cx);
         self.daemon = o.daemon;
-        self.x11 = o.x11;
-        self.camera = o.camera;
-        self.usb = o.usb;
-        self.askroot = o.askroot;
+        self.x11 = o.x11();
+        self.camera = o.camera();
+        self.usb = o.usb();
+        self.askroot = o.askroot();
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
         self.binds = o
-            .binds
+            .bind_args
             .iter()
             .map(|b| self.bind_row(b.kind, &b.dir, window, cx))
             .collect();
@@ -469,7 +466,7 @@ impl Draft {
                 cx,
                 BindKind::ALL
                     .iter()
-                    .map(|k| SharedString::from(k.label()))
+                    .map(|k| SharedString::from(bind_label(*k)))
                     .collect(),
                 ix,
             ),
@@ -512,7 +509,7 @@ impl Draft {
 
     // ---- what the fields amount to ----
 
-    pub fn opts(&self, cx: &App) -> SandpadOpts {
+    pub fn opts(&self, cx: &App) -> Cli {
         let zygote = value(&self.zygote, cx);
         let box_name = value(&self.box_name, cx);
         let iface = self
@@ -522,58 +519,59 @@ impl Draft {
             .filter(|ix| ix.row > 0)
             .and_then(|_| chosen(&self.iface, cx))
             .map(|s| s.to_string());
-        SandpadOpts {
-            joining: self.joining,
-            separate: self.separate,
-            zygote: (!zygote.is_empty()).then_some(zygote),
-            daemon: self.daemon,
-            box_: match self.box_mode {
-                1 if !box_name.is_empty() => BoxChoice::Named(box_name),
-                _ => BoxChoice::Default,
-            },
-            binds: self
-                .binds
-                .iter()
-                .filter_map(|b| {
-                    let dir = value(&b.dir, cx);
-                    let kind = b
-                        .kind
-                        .read(cx)
-                        .selected_index(cx)
-                        .map(|ix| BindKind::ALL[ix.row.min(2)])
-                        .unwrap_or(BindKind::Rw);
-                    (!dir.is_empty()).then_some(Bind { kind, dir })
-                })
-                .collect(),
-            chdir: Some(value(&self.chdir, cx)).filter(|d| !d.is_empty()),
-            net: self.net,
-            via_ifs: if self.net && iface.is_some() {
-                let mut via: Vec<String> = Vec::new();
-                for v in self.via.iter().filter_map(|v| chosen(v, cx)) {
-                    let v = v.to_string();
-                    if Some(&v) != iface.as_ref() && !via.contains(&v) {
-                        via.push(v);
-                    }
-                }
-                via
-            } else {
-                Vec::new()
-            },
-            out_if: if self.net { iface } else { None },
-            ipv6: self.net && self.ipv6,
-            listen: if self.net {
-                listen_specs(self.listen_mode, &value(&self.listen_ports, cx))
-            } else {
-                Vec::new()
-            },
-            x11: self.x11,
-            camera: self.camera,
-            usb: self.usb,
-            askroot: self.askroot,
-            root: self.root,
-            snap: self.snap,
-            own: self.own.clone(),
+        let mut o = Cli::default();
+        o.interactive = self.joining == Joining::Interactive;
+        o.detach = self.joining == Joining::Detached;
+        o.separate = self.separate;
+        o.zygote = (!zygote.is_empty()).then_some(zygote);
+        o.daemon = self.daemon;
+        o.box_ = (self.box_mode == 1 && !box_name.is_empty()).then_some(box_name);
+        o.bind_args = self
+            .binds
+            .iter()
+            .filter_map(|b| {
+                let dir = value(&b.dir, cx);
+                let kind = b
+                    .kind
+                    .read(cx)
+                    .selected_index(cx)
+                    .map(|ix| BindKind::ALL[ix.row.min(2)])
+                    .unwrap_or(BindKind::Rw);
+                (!dir.is_empty()).then_some(BindArg { kind, dir })
+            })
+            .collect();
+        o.chdir = Some(value(&self.chdir, cx)).filter(|d| !d.is_empty());
+        if self.net {
+            // the interfaces as sandpad reads them: the first is the one
+            // traffic leaves through, a bare -n is the empty one; without a
+            // first interface a further one would become it
+            o.net_ifs = match iface {
+                Some(iface) => std::iter::once(iface)
+                    .chain(
+                        self.via
+                            .iter()
+                            .filter_map(|v| chosen(v, cx))
+                            .map(|v| v.to_string()),
+                    )
+                    .collect(),
+                None => vec![String::new()],
+            };
+            o.ipv6 = self.ipv6;
+            o.listen_specs = listen_specs(self.listen_mode, &value(&self.listen_ports, cx));
         }
+        o.x11_flag = self.x11;
+        o.permissions = [
+            (self.camera, Permission::Camera),
+            (self.usb, Permission::Usb),
+            (self.askroot, Permission::Root),
+        ]
+        .iter()
+        .filter_map(|(on, permission)| on.then_some(*permission))
+        .collect();
+        o.root = self.root;
+        o.snap = self.snap;
+        o.own = self.own.clone();
+        o
     }
 
     /// The box as named for icons and slugs: `runet`, or `` for the default.
@@ -1156,7 +1154,7 @@ impl Draft {
                                         |d, w, cx| d.add_via(w, cx),
                                     ))
                                     .child(hint(
-                                        "its own routes only, e.g. a VPN's subnets  -nIFACE",
+                                        "its own routes only, e.g. a VPN's subnets  -n=IFACE",
                                         cx,
                                     )),
                             ),
@@ -1474,5 +1472,13 @@ impl Draft {
                     .border_color(cx.theme().border)
                     .child(footer),
             )
+    }
+}
+
+fn bind_label(kind: BindKind) -> &'static str {
+    match kind {
+        BindKind::Rw => "read-write",
+        BindKind::Ro => "read-only",
+        BindKind::Workdir => "workdir",
     }
 }

@@ -23,7 +23,7 @@ use gpui_kit::*;
 
 use desktop::Entry;
 use editor::Draft;
-use exec::{BoxChoice, Launch};
+use exec::Launch;
 
 const USAGE: &str = "usage: sandpad-ui [--new | LAUNCHER_ID] [--size WxH] [--theme MODE]
 
@@ -503,10 +503,7 @@ impl SandpadUi {
         let launch = e.exec().and_then(|x| Launch::parse(&x));
         let (box_name, program, badges) = match &launch {
             Some(l) => {
-                let box_name = match &l.opts.box_ {
-                    BoxChoice::Default => "default".to_string(),
-                    BoxChoice::Named(n) => n.clone(),
-                };
+                let box_name = l.opts.box_.clone().unwrap_or_else(|| "default".into());
                 let program = l
                     .program
                     .rsplit('/')
@@ -514,19 +511,19 @@ impl SandpadUi {
                     .unwrap_or(&l.program)
                     .to_string();
                 let mut badges = Vec::new();
-                if l.opts.net {
+                if l.opts.net() {
                     badges.push("net");
                 }
-                if l.opts.x11 {
+                if l.opts.x11() {
                     badges.push("x11");
                 }
-                if l.opts.camera {
+                if l.opts.camera() {
                     badges.push("camera");
                 }
-                if l.opts.usb {
+                if l.opts.usb() {
                     badges.push("usb");
                 }
-                if l.opts.askroot || l.opts.root {
+                if l.opts.askroot() || l.opts.root {
                     badges.push("root");
                 }
                 (box_name, program, badges)

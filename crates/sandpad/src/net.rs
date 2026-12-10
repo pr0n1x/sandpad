@@ -108,18 +108,18 @@ pub struct Helpers<'a> {
 pub struct Net {
     /// -4, or nothing with -6 (pasta's defaults are both)
     pasta_ip: Vec<String>,
-    /// -nIFACE: mirror IFACE inside and pin pasta's sockets to it
+    /// -n=IFACE: mirror IFACE inside and pin pasta's sockets to it
     out_args: Vec<String>,
     /// DNS forwarding: pasta's resolver address inside, and how it forwards
     fwd_args: Vec<String>,
     dns_fwd: String,
     /// -l: inbound port forwarding; empty leaves pasta's `auto`
     listen_args: Vec<String>,
-    /// further -nIFACE: interfaces mirrored inside for their own routes
+    /// further -n=IFACE: interfaces mirrored inside for their own routes
     via_ifs: Vec<String>,
 }
 
-/// A further -nIFACE gets a pasta of its own, mirroring IFACE with its
+/// A further -n=IFACE gets a pasta of its own, mirroring IFACE with its
 /// routes (the default one is removed afterwards). Unlike the first
 /// interface's, its sockets aren't pinned: the routes copied from the host
 /// lead through IFACE there as well, and unpinned sockets reach the host's

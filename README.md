@@ -117,9 +117,14 @@ on `PATH`. Nothing else needs them.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
+
+Use `sandpad --help` for full option descriptions, `sandpad -h` for a
+short reference, and `sandpad --version` for the installed version.
+Options stop at the app: everything after it is passed through verbatim.
+Use `--` before the app if its name starts with `-`.
 
 - `-i`, `--interactive` — drop `--new-session` so an interactive shell inside
   the sandbox gets job control (like `docker run -i`). Only safe when the
@@ -190,7 +195,7 @@ sandpad [-b NAME|DIR] --reset-system
   bare NAME means `~/sandpad/NAME`, anything containing a slash is taken
   as a directory. Without it the app uses the shared box
   `~/sandpad/default` that all apps see together.
-- `-n[IFACE]`, `--net[=IFACE]` — outbound internet access, still in a separate network
+- `-n[=IFACE]`, `--net[=IFACE]` — outbound internet access, still in a separate network
   namespace: bwrap creates the namespaces as usual, then `pasta` (rootless
   user-mode NAT, as used by Podman) *attaches* to the sandbox netns and relays
   TCP/UDP through unprivileged host sockets; the app is held on bwrap's
@@ -210,7 +215,7 @@ sandpad [-b NAME|DIR] --reset-system
   of the box; `ping` replies additionally need unprivileged ping sockets
   enabled on the host — see the ICMP note in Notes below.
 
-  The optional IFACE (must be attached: `-nenp39s0` or `--net=enp39s0`)
+  The optional IFACE (must be attached: `-n=enp39s0` or `--net=enp39s0`)
   mirrors that interface inside the sandbox (pasta `-i`) and pins pasta's
   host sockets to it (`--outbound-if4`, via `SO_BINDTODEVICE`). Bound sockets
   bypass policy routing, so sandbox traffic goes straight out of IFACE even
@@ -220,9 +225,9 @@ sandpad [-b NAME|DIR] --reset-system
   `resolvectl dns IFACE` lists), since pinned sockets can't reach the host's
   loopback resolver.
 
-  `-nIFACE` can be repeated: the first interface stays the pinned one and
+  `-n=IFACE` can be repeated: the first interface stays the pinned one and
   owns the default route, every further one adds only its own routes.
-  `-nenp39s0 -ntun0` leaves through the physical uplink while the subnets a
+  `-n=enp39s0 -n=tun0` leaves through the physical uplink while the subnets a
   VPN routes through `tun0` stay reachable — the host's routing, minus the
   tunnel that owns its default route. Each further interface gets a pasta of
   its own, which mirrors the interface with the routes the host's main table
@@ -237,7 +242,7 @@ sandpad [-b NAME|DIR] --reset-system
   `127.0.0.1` seen from inside) stays with the first interface's pasta.
   Order matters, and so do the interfaces at launch: a missing one fails the
   run, and routes are copied once — after a VPN reconnects with different
-  routes the sandbox has to be restarted. A bare `-n` next to `-nIFACE`
+  routes the sandbox has to be restarted. A bare `-n` next to `-n=IFACE`
   changes nothing.
 - `-6`, `--ipv6` — with `-n`, also enable IPv6 in the sandbox network; the
   default is IPv4-only (pasta `-4`). On hosts with IPv6 disabled, pasta then

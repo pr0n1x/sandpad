@@ -57,16 +57,17 @@ follows from the difference:
 | how | `bwrap ... app` | `setns()` into the namespaces, `fork()`, `exec` |
 | parent of the program | bwrap's init (pid 1 inside) | the joining `sandpad` (reads as 0 inside) |
 | AppArmor (Ubuntu) | bwrap's profile | unconfined |
-| code | `main.rs`, `net.rs` | `join.rs` |
+| code | `lib.rs`, `net.rs` | `join.rs` |
 
 ## Source layout
 
 A Cargo workspace of three crates.
 
 ```
-crates/sandpad/          the launcher (binary `sandpad`)
-  src/main.rs            the whole run: options → bwrap arguments → join or start
-  src/cli.rs             option parsing, usage and help text
+crates/sandpad/          the launcher (binary `sandpad`, and a library of the same name)
+  src/main.rs            the binary: calls the library's `run()`
+  src/lib.rs             the whole run: options → bwrap arguments → join or start
+  src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -98,7 +99,7 @@ under a libexec directory, or on `PATH`.
 
 ## Life of a run
 
-`main()` in `main.rs` is one long function, in this order:
+`run()` in `lib.rs` is one long function, in this order:
 
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
    everything after it is the app's own.
@@ -396,7 +397,7 @@ the app has not started yet:
    and configures an interface, routes, DNS forwarding and port forwards
    in the sandbox's network namespace. It only *attaches* to namespaces
    bwrap created, which Ubuntu's restriction on unprivileged user
-   namespaces does not gate. Further `-nIFACE` run pasta again for their
+   namespaces does not gate. Further `-n=IFACE` run pasta again for their
    routes;
 2. sysctls are written through `nsenter`: `ping_group_range`, and the
    `--snap` namespace limit;
@@ -548,14 +549,16 @@ namespace, without a clean shutdown.
 
 ## sandpad-ui
 
-`crates/ui` is a separate desktop program (gpui-kit) and shares no code
-with the launcher. A sandboxed launcher is a `.desktop` file in
+`crates/ui` is a separate desktop program (gpui-kit). Of the launcher it
+uses the option definition only, `sandpad::cli`. A sandboxed launcher is a `.desktop` file in
 `~/.local/share/applications` whose `Exec` line goes through `sandpad`.
 The UI reads everything from that line and writes it back, so it has no
 configuration of its own:
 
-- `exec.rs` parses and prints the `Exec` line. Its option table mirrors
-  `cli.rs` by hand and must be changed together with it;
+- `exec.rs` parses and prints the `Exec` line. The sandpad options in it
+  are read by `cli::parse` and written by `Cli::to_args`, which resolve
+  nothing against the filesystem: a launcher whose directory is gone
+  still loads;
 - `desktop.rs` is a line-preserving `.desktop` reader and writer;
 - `editor.rs` is the form; `rules.rs` holds per-program prefills (window
   class, browser flags); `icon.rs` badges icons; `run.rs` launches.
@@ -578,5 +581,6 @@ Worth knowing before changing anything:
   runs and minders hold the lock; leftovers die with the sandbox.
 - **The registry trusts pid plus start time.** Entries of dead sandboxes
   stay on disk until a later run of the same key finds them stale.
-- **`cli.rs` and `crates/ui/src/exec.rs` are two copies of the option
-  table.** A new option needs both.
+- **A new option needs `Cli::to_args` too**, or sandpad-ui drops it when
+  it saves a launcher; and a field in the editor (`editor.rs`) to be set
+  there.

@@ -472,16 +472,34 @@ fn default_and_named_boxes_are_created_under_home() {
 
 #[test]
 fn usage_errors_and_help_through_the_binary() {
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let output = Command::new(SANDPAD).arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag}: {}", stderr(&output));
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if flag == "-h" || flag == "--help" {
+            assert!(stdout.contains("Usage:"));
+            assert!(stdout.contains("--reset-system"));
+            assert!(stdout.contains("--net"));
+        } else {
+            assert_eq!(
+                stdout.trim(),
+                concat!("sandpad ", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+    for args in [
+        &[][..],
+        &["--bogus"][..],
+        &["--box"][..],
+        &["-id", "app"][..],
+    ] {
+        let output = Command::new(SANDPAD).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains("error:"));
+    }
     let s = Scratch::new("usage");
-    let o = s.sandpad().output().unwrap();
-    assert_eq!(o.status.code(), Some(2));
-    assert!(stderr(&o).starts_with("usage: sandpad"));
-    let o = s.sandpad().arg("-h").output().unwrap();
-    assert_eq!(o.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("--reset-system"));
-    let o = s.sandpad().arg("--bogus").arg("sh").output().unwrap();
-    assert_eq!(o.status.code(), Some(2));
-    assert!(stderr(&o).contains("unrecognized option '--bogus'"));
     let o = s.sandpad().arg("no-such-app-here").output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("app not found: no-such-app-here"));

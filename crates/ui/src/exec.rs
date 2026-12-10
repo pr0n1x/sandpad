@@ -5,9 +5,11 @@
 //! ```
 //!
 //! Parsed into a [`Launch`] and written back from one. The sandpad options
-//! are the same table as `sandpad`'s own `cli.rs`, but kept as text: nothing
-//! is resolved against the filesystem, so a launcher whose bind dir is gone
-//! still loads and can be fixed here.
+//! are sandpad's own [`Cli`], which keeps them as typed: nothing is resolved
+//! against the filesystem, so a launcher whose bind dir is gone still loads
+//! and can be fixed here.
+
+use sandpad::cli::{self, Cli, Listen, ListenSpec};
 
 /// Split a desktop `Exec` value into arguments: space-separated, a
 /// double-quoted argument may hold spaces and the escapes `\"`, `` \` ``,
@@ -105,354 +107,35 @@ pub fn is_sandpad_exec(exec: &str) -> bool {
     Launch::parse(exec).is_some()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindKind {
-    /// -w: read-write
-    Rw,
-    /// -r: read-only
-    Ro,
-    /// -W: read-write, and the app starts there
-    Workdir,
-}
-
-impl BindKind {
-    pub fn flag(self) -> &'static str {
-        match self {
-            BindKind::Rw => "-w",
-            BindKind::Ro => "-r",
-            BindKind::Workdir => "-W",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            BindKind::Rw => "read-write",
-            BindKind::Ro => "read-only",
-            BindKind::Workdir => "workdir",
-        }
-    }
-
-    pub const ALL: [BindKind; 3] = [BindKind::Rw, BindKind::Ro, BindKind::Workdir];
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bind {
-    pub kind: BindKind,
-    pub dir: String,
-}
-
-/// Which box the sandbox uses.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum BoxChoice {
-    /// no -b: ~/sandpad/default
-    #[default]
-    Default,
-    /// -b NAME, or -b DIR when it has a slash
-    Named(String),
-}
-
-/// What a launcher's -l specs amount to, as sandpad reads them: `auto` and
-/// `none` replace what came before, port specs add up. The mode (0 auto,
+/// What a launcher's -l specs amount to, for the editor: the mode (0 auto,
 /// 1 none, 2 listed ports) and the port specs.
-pub fn listen_mode(specs: &[String]) -> (usize, Vec<String>) {
-    let mut mode = 0;
-    let mut ports = Vec::new();
-    for s in specs {
-        match s.as_str() {
-            "auto" | "none" => {
-                mode = usize::from(s == "none");
-                ports.clear();
-            }
-            _ => {
-                mode = 2;
-                ports.push(s.clone());
-            }
-        }
+pub fn listen_mode(listen: &Listen) -> (usize, Vec<String>) {
+    match listen {
+        Listen::Auto => (0, Vec::new()),
+        Listen::None => (1, Vec::new()),
+        Listen::Ports { tcp, udp } => (
+            2,
+            tcp.iter()
+                .cloned()
+                .chain(udp.iter().map(|ports| format!("{ports}/udp")))
+                .collect(),
+        ),
     }
-    (mode, ports)
 }
 
 /// The -l specs of a mode and the editor's port field (specs separated by
-/// spaces). "Listed ports" with nothing listed forwards nothing, rather
-/// than falling back to everything.
-pub fn listen_specs(mode: usize, ports: &str) -> Vec<String> {
-    let listed: Vec<String> = ports.split_whitespace().map(String::from).collect();
+/// spaces; what is no port spec is left out). "Listed ports" with nothing
+/// listed forwards nothing, rather than falling back to everything.
+pub fn listen_specs(mode: usize, ports: &str) -> Vec<ListenSpec> {
+    let listed: Vec<ListenSpec> = ports
+        .split_whitespace()
+        .filter_map(|spec| spec.parse().ok())
+        .filter(|spec| !matches!(spec, ListenSpec::Auto | ListenSpec::None))
+        .collect();
     match mode {
         0 => Vec::new(),
         2 if !listed.is_empty() => listed,
-        _ => vec!["none".into()],
-    }
-}
-
-/// How a run stands to its command: -i, --detach, or neither. Mirrors
-/// `Joining` in crates/sandpad/src/cli.rs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Joining {
-    #[default]
-    Attached,
-    Interactive,
-    Detached,
-}
-
-/// sandpad's options, as text. Mirrors `Opts` in crates/sandpad/src/cli.rs.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SandpadOpts {
-    pub joining: Joining,
-    pub separate: bool,
-    pub zygote: Option<String>,
-    /// -Z
-    pub daemon: bool,
-    pub box_: BoxChoice,
-    pub binds: Vec<Bind>,
-    pub chdir: Option<String>,
-    pub net: bool,
-    pub out_if: Option<String>,
-    /// further -nIFACE: interfaces whose own routes are reachable as well
-    pub via_ifs: Vec<String>,
-    pub ipv6: bool,
-    /// -l specs, verbatim and in order
-    pub listen: Vec<String>,
-    pub x11: bool,
-    pub camera: bool,
-    pub usb: bool,
-    pub askroot: bool,
-    pub root: bool,
-    pub snap: bool,
-    /// --own paths, verbatim and in order
-    pub own: Vec<String>,
-}
-
-impl SandpadOpts {
-    /// Parse the sandpad options at the front of `args`; returns them and the
-    /// index of the program. `None` when an option is unknown or lacks its
-    /// value, or when no program follows.
-    pub fn parse(args: &[String]) -> Option<(SandpadOpts, usize)> {
-        let mut o = SandpadOpts::default();
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            if arg == "--" {
-                i += 1;
-                break;
-            }
-            if !arg.starts_with('-') || arg == "-" {
-                break;
-            }
-            i += 1;
-            if let Some(long) = arg.strip_prefix("--") {
-                let (name, attached) = match long.split_once('=') {
-                    Some((n, v)) => (n, Some(v.to_string())),
-                    None => (long, None),
-                };
-                let mut value = || -> Option<String> {
-                    attached.clone().or_else(|| {
-                        let v = args.get(i).cloned();
-                        if v.is_some() {
-                            i += 1;
-                        }
-                        v
-                    })
-                };
-                match name {
-                    "interactive" => o.join(Joining::Interactive)?,
-                    "detach" => o.join(Joining::Detached)?,
-                    "separate" => o.separate = true,
-                    "zygote" => o.zygote = Some(value()?),
-                    "daemon" => o.daemon = true,
-                    "bind" => o.binds.push(Bind {
-                        kind: BindKind::Rw,
-                        dir: value()?,
-                    }),
-                    "workdir" => o.binds.push(Bind {
-                        kind: BindKind::Workdir,
-                        dir: value()?,
-                    }),
-                    "ro-bind" => o.binds.push(Bind {
-                        kind: BindKind::Ro,
-                        dir: value()?,
-                    }),
-                    "chdir" => o.chdir = Some(value()?),
-                    "box" => o.box_ = BoxChoice::Named(value()?),
-                    "net" => {
-                        o.net = true;
-                        o.net_if(attached.filter(|s| !s.is_empty()));
-                    }
-                    "ipv6" => o.ipv6 = true,
-                    "listen" => o.listen.push(value()?),
-                    "x11" => o.x11 = true,
-                    "permissions" => o.permissions(&value()?)?,
-                    "root" => o.root = true,
-                    "snap" => o.snap = true,
-                    "own" => o.own.push(value()?),
-                    _ => return None, // --reset-system has no launcher; anything else is unknown
-                }
-                continue;
-            }
-            let shorts: Vec<char> = arg[1..].chars().collect();
-            let mut k = 0;
-            while k < shorts.len() {
-                let c = shorts[k];
-                let rest: String = shorts[k + 1..].iter().collect();
-                let attached = (!rest.is_empty()).then_some(rest);
-                let takes_value = matches!(c, 'w' | 'W' | 'r' | 'c' | 'b' | 'p' | 'z' | 'l');
-                let mut value = || -> Option<String> {
-                    attached.clone().or_else(|| {
-                        let v = args.get(i).cloned();
-                        if v.is_some() {
-                            i += 1;
-                        }
-                        v
-                    })
-                };
-                match c {
-                    'i' => o.join(Joining::Interactive)?,
-                    's' => o.separate = true,
-                    'z' => o.zygote = Some(value()?),
-                    'Z' => o.daemon = true,
-                    '6' => o.ipv6 = true,
-                    'l' => o.listen.push(value()?),
-                    'x' => o.x11 = true,
-                    'n' => {
-                        o.net = true;
-                        o.net_if(attached);
-                        break; // -nIFACE: the rest of the cluster is the interface
-                    }
-                    'w' => o.binds.push(Bind {
-                        kind: BindKind::Rw,
-                        dir: value()?,
-                    }),
-                    'W' => o.binds.push(Bind {
-                        kind: BindKind::Workdir,
-                        dir: value()?,
-                    }),
-                    'r' => o.binds.push(Bind {
-                        kind: BindKind::Ro,
-                        dir: value()?,
-                    }),
-                    'c' => o.chdir = Some(value()?),
-                    'd' => o.join(Joining::Detached)?,
-                    'b' => o.box_ = BoxChoice::Named(value()?),
-                    'p' => o.permissions(&value()?)?,
-                    _ => return None,
-                }
-                if takes_value {
-                    break;
-                }
-                k += 1;
-            }
-        }
-        (i < args.len()).then_some((o, i))
-    }
-
-    /// -nIFACE: the first interface carries the default route, the ones
-    /// after it only their own routes; a bare -n adds nothing
-    fn net_if(&mut self, iface: Option<String>) {
-        let Some(iface) = iface else { return };
-        if self.out_if.is_none() {
-            self.out_if = Some(iface);
-        } else if self.out_if.as_ref() != Some(&iface) && !self.via_ifs.contains(&iface) {
-            self.via_ifs.push(iface);
-        }
-    }
-
-    fn permissions(&mut self, list: &str) -> Option<()> {
-        for p in list.split(',') {
-            match p {
-                "camera" => self.camera = true,
-                "usb" => self.usb = true,
-                "x11" => self.x11 = true,
-                "root" => self.askroot = true,
-                "" => {}
-                _ => return None,
-            }
-        }
-        Some(())
-    }
-
-    /// -i or --detach: one of them, as sandpad itself has it.
-    fn join(&mut self, how: Joining) -> Option<()> {
-        if self.joining != Joining::Attached && self.joining != how {
-            return None;
-        }
-        self.joining = how;
-        Some(())
-    }
-
-    /// The options as arguments, in a fixed order.
-    pub fn to_args(&self) -> Vec<String> {
-        let mut a = Vec::new();
-        if self.joining == Joining::Interactive {
-            a.push("-i".into());
-        }
-        if self.separate {
-            a.push("-s".into());
-        }
-        if self.joining == Joining::Detached {
-            a.push("-d".into());
-        }
-        if let Some(z) = &self.zygote {
-            a.push("-z".into());
-            a.push(z.clone());
-        }
-        if self.daemon {
-            a.push("-Z".into());
-        }
-        match &self.box_ {
-            BoxChoice::Default => {}
-            BoxChoice::Named(name) => {
-                a.push("-b".into());
-                a.push(name.clone());
-            }
-        }
-        if self.net {
-            a.push(format!("-n{}", self.out_if.as_deref().unwrap_or("")));
-            // without a first interface a further one would become it
-            if self.out_if.is_some() {
-                a.extend(self.via_ifs.iter().map(|i| format!("-n{i}")));
-            }
-        }
-        if self.ipv6 {
-            a.push("-6".into());
-        }
-        for l in &self.listen {
-            a.push("-l".into());
-            a.push(l.clone());
-        }
-        if self.x11 {
-            a.push("-x".into());
-        }
-        let perms: Vec<&str> = [
-            (self.camera, "camera"),
-            (self.usb, "usb"),
-            (self.askroot, "root"),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, p)| *p)
-        .collect();
-        if !perms.is_empty() {
-            a.push("-p".into());
-            a.push(perms.join(","));
-        }
-        if self.root {
-            a.push("--root".into());
-        }
-        if self.snap {
-            a.push("--snap".into());
-        }
-        for p in &self.own {
-            a.push("--own".into());
-            a.push(p.clone());
-        }
-        for b in &self.binds {
-            a.push(b.kind.flag().into());
-            a.push(b.dir.clone());
-        }
-        if let Some(d) = &self.chdir {
-            a.push("-c".into());
-            a.push(d.clone());
-        }
-        a
+        _ => vec![ListenSpec::None],
     }
 }
 
@@ -463,7 +146,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// the sandpad word as written: `sandpad`, or a path to it
     pub sandpad: String,
-    pub opts: SandpadOpts,
+    /// sandpad's options; its `cmd` is empty, held in `program` and `args`
+    pub opts: Cli,
     pub program: String,
     /// the program's arguments, field codes included
     pub args: Vec<String>,
@@ -485,14 +169,18 @@ impl Launch {
         if !is_sandpad_word(sandpad) {
             return None;
         }
-        let rest = &words[i + 1..];
-        let (opts, at) = SandpadOpts::parse(rest)?;
+        let mut opts = cli::parse(words[i + 1..].to_vec()).ok()?;
+        // --reset-system has no launcher, with an app or without
+        if opts.reset {
+            return None;
+        }
+        let mut cmd = std::mem::take(&mut opts.cmd).into_iter();
         Some(Launch {
             env,
             sandpad: sandpad.clone(),
             opts,
-            program: rest[at].clone(),
-            args: rest[at + 1..].to_vec(),
+            program: cmd.next()?,
+            args: cmd.collect(),
         })
     }
 
@@ -561,6 +249,7 @@ pub const FIELD_CODES: [(&str, &str); 5] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandpad::cli::BindKind;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -598,13 +287,13 @@ mod tests {
 
     #[test]
     fn further_interfaces_round_trip() {
-        let l = Launch::parse("sandpad -neth0 --net=tun0 -n -ntun0 -neth0 -nwg0 app").unwrap();
-        assert_eq!(l.opts.out_if.as_deref(), Some("eth0"));
-        assert_eq!(l.opts.via_ifs, s(&["tun0", "wg0"]));
-        assert_eq!(l.opts.to_args(), s(&["-neth0", "-ntun0", "-nwg0"]));
+        let l = Launch::parse("sandpad -n=eth0 --net=tun0 -n -n=tun0 -xn=eth0 -n=wg0 app").unwrap();
+        assert_eq!(l.opts.out_if(), Some("eth0"));
+        assert_eq!(l.opts.via_ifs(), s(&["tun0", "wg0"]));
+        assert_eq!(l.opts.to_args(), s(&["-n=eth0", "-n=tun0", "-n=wg0", "-x"]));
         let mut o = l.opts.clone();
-        o.out_if = None;
-        assert_eq!(o.to_args(), s(&["-n"]));
+        o.net_ifs = s(&[""]);
+        assert_eq!(o.to_args(), s(&["-n", "-x"]));
     }
 
     #[test]
@@ -620,28 +309,41 @@ mod tests {
     #[test]
     fn listen_and_daemon_round_trip() {
         let l = Launch::parse("sandpad -Z -n -l 8080 --listen=80,443 -l 5353/udp app").unwrap();
-        assert!(l.opts.daemon && l.opts.net);
-        assert_eq!(l.opts.listen, s(&["8080", "80,443", "5353/udp"]));
+        assert!(l.opts.daemon && l.opts.net());
+        assert_eq!(
+            listen_mode(&l.opts.listen()),
+            (2, s(&["8080", "80,443", "5353/udp"]))
+        );
         assert_eq!(
             l.opts.to_args(),
             s(&["-Z", "-n", "-l", "8080", "-l", "80,443", "-l", "5353/udp"])
         );
-        assert_eq!(listen_specs(0, "80"), s(&[]));
-        assert_eq!(listen_specs(1, "80"), s(&["none"]));
-        assert_eq!(listen_specs(2, " 80  81/udp "), s(&["80", "81/udp"]));
-        assert_eq!(listen_specs(2, "  "), s(&["none"]));
-        assert_eq!(listen_mode(&[]), (0, vec![]));
-        assert_eq!(listen_mode(&s(&["80", "auto"])), (0, vec![]));
-        assert_eq!(listen_mode(&s(&["80", "none"])), (1, vec![]));
-        assert_eq!(
-            listen_mode(&s(&["none", "80", "81/udp"])),
-            (2, s(&["80", "81/udp"]))
-        );
+        let specs = |mode, ports| -> Vec<String> {
+            listen_specs(mode, ports)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(specs(0, "80"), s(&[]));
+        assert_eq!(specs(1, "80"), s(&["none"]));
+        assert_eq!(specs(2, " 80  81/udp "), s(&["80", "81/udp"]));
+        assert_eq!(specs(2, "  "), s(&["none"]));
+        // what is no port spec is left out
+        assert_eq!(specs(2, "80 bogus auto"), s(&["80"]));
+        assert_eq!(specs(2, "bogus"), s(&["none"]));
+        let mode = |args: &str| {
+            let l = Launch::parse(&format!("sandpad -n {args} app")).unwrap();
+            listen_mode(&l.opts.listen())
+        };
+        assert_eq!(mode(""), (0, vec![]));
+        assert_eq!(mode("-l 80 -l auto"), (0, vec![]));
+        assert_eq!(mode("-l 80 -l none"), (1, vec![]));
+        assert_eq!(mode("-l none -l 80 -l 81/udp"), (2, s(&["80", "81/udp"])));
     }
 
     #[test]
     fn chrome_launcher() {
-        let exec = "env CHROME_DESKTOP=google-chrome-runet.desktop sandpad -b runet -nenp39s0 -x -p camera /opt/google/chrome/google-chrome --no-sandbox --class=google-chrome-runet %U";
+        let exec = "env CHROME_DESKTOP=google-chrome-runet.desktop sandpad -b runet -n=enp39s0 -x -p camera /opt/google/chrome/google-chrome --no-sandbox --class=google-chrome-runet %U";
         let l = Launch::parse(exec).expect("parses");
         assert_eq!(
             l.env,
@@ -650,9 +352,9 @@ mod tests {
                 "google-chrome-runet.desktop".into()
             )]
         );
-        assert_eq!(l.opts.box_, BoxChoice::Named("runet".into()));
-        assert!(l.opts.net && l.opts.x11 && l.opts.camera);
-        assert_eq!(l.opts.out_if.as_deref(), Some("enp39s0"));
+        assert_eq!(l.opts.box_.as_deref(), Some("runet"));
+        assert!(l.opts.net() && l.opts.x11() && l.opts.camera());
+        assert_eq!(l.opts.out_if(), Some("enp39s0"));
         assert_eq!(l.program, "/opt/google/chrome/google-chrome");
         assert_eq!(
             l.args,
@@ -666,17 +368,17 @@ mod tests {
 
     #[test]
     fn binds_and_paths() {
-        let exec = "/home/me/bin/sandpad -b runet -nenp39s0 -w /home/me/Видео -w /home/me/Soft -c /home/me /bin/qbittorrent %U";
+        let exec = "/home/me/bin/sandpad -b runet -n=enp39s0 -w /home/me/Видео -w /home/me/Soft -c /home/me /bin/qbittorrent %U";
         let l = Launch::parse(exec).expect("parses");
         assert_eq!(l.sandpad, "/home/me/bin/sandpad");
-        assert_eq!(l.opts.binds.len(), 2);
-        assert_eq!(l.opts.binds[0].kind, BindKind::Rw);
+        assert_eq!(l.opts.bind_args.len(), 2);
+        assert_eq!(l.opts.bind_args[0].kind, BindKind::Rw);
         assert_eq!(l.opts.chdir.as_deref(), Some("/home/me"));
         assert_eq!(l.to_exec(), exec);
         let exec = "sandpad -n -p camera,usb -b wault -r /opt/x /opt/x/AppRun --no-sandbox";
         let l = Launch::parse(exec).expect("parses");
-        assert!(l.opts.usb && l.opts.out_if.is_none());
-        assert_eq!(l.opts.binds[0].kind, BindKind::Ro);
+        assert!(l.opts.usb() && l.opts.out_if().is_none());
+        assert_eq!(l.opts.bind_args[0].kind, BindKind::Ro);
         assert_eq!(
             l.to_exec(),
             "sandpad -b wault -n -p camera,usb -r /opt/x /opt/x/AppRun --no-sandbox"
@@ -689,6 +391,12 @@ mod tests {
         assert!(Launch::parse("env A=1 firefox").is_none());
         assert!(Launch::parse("sandpad --bogus app").is_none());
         assert!(Launch::parse("sandpad -b x").is_none()); // no program
+        assert!(Launch::parse("sandpad --reset-system").is_none());
+        assert!(Launch::parse("sandpad --reset-system app").is_none());
+        assert!(Launch::parse("sandpad --help").is_none());
+        // a bind dir that is gone is no reason not to read the launcher
+        let l = Launch::parse("sandpad -w /no/such/dir -c /nor/this app").unwrap();
+        assert_eq!(l.to_exec(), "sandpad -w /no/such/dir -c /nor/this app");
         assert!(is_sandpad_exec("sandbox -b runet max %U"));
     }
 }
