@@ -100,7 +100,9 @@ under a libexec directory, or on `PATH`.
 
 ## Life of a run
 
-`run()` in `lib.rs` is one long function, in this order:
+`run()` in `lib.rs` is one long function, in this order. It returns the
+status the run ends with, or a `RunError`; `main` turns either into the
+process's exit ([How a run fails](#how-a-run-fails)).
 
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
    everything after it is the app's own.
@@ -117,7 +119,7 @@ under a libexec directory, or on `PATH`.
 5. **Compute the shape**: the options that decide what a program would see
    inside, as a list of strings (`-b /path`, `-n`, `--snap`, `-w /dir`, …).
 6. **Look for a running sandbox** of that shape or name
-   (`join::Registry::find`). If there is one: **join** it and exit with the
+   (`join::Registry::find`). If there is one: **join** it and return the
    command's status. The bwrap arguments built in step 4 are not thrown
    away: the environment edits and capabilities in them are applied to the
    joined command by hand.

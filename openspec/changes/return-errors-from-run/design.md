@@ -34,12 +34,12 @@ warnings, D5 for forked children, D15 for thiserror and `#[from]`).
 
 **`RunError`** in `lib.rs`, one variant per failure of `run()` itself, each
 with the text its `die` prints today: `NoX11Socket { path }`,
-`AppNotFound { name }`, `NoSnap`, `NoRuntimeDir`, `OpenLog { path, source }`,
-`Fork { source }`, `SandboxNotStarted { said }`, `OpenNull { source }`,
-`Bwrap { source }`, `WaitBwrap { source }`, `DetachNothing` (`:715`:
+`AppNotFound { name }`, `NoSnap`, `NoRuntimeDir`, `Open { path, source }`,
+`Fork { source }`, `SandboxNotStarted { said }`, `Open` again for
+`/dev/null`, `Bwrap { source }`, `WaitBwrap { source }`, `DetachNothing` (`:715`:
 `--detach` with no running sandbox to leave the app in), and
 `Cli(#[from] CliError)`. `exit_status()` returns clap's status for `Cli`
-and 1 for the rest (design-typed-errors D3). The variants of the later
+and 1 for the rest, as an `ExitCode` (D2) (design-typed-errors D3). The variants of the later
 children's enums are added by those children.
 
 **`run()`** returns `Ok(ExitCode)` with the app's status where it calls
@@ -49,10 +49,11 @@ whichever way. The join closure returns its status in place of `-> !`.
 The daemon parent keeps `mem::forget(cleanup)` — the daemon owns the
 layers from there.
 
-**`main`**: `match sandpad::run()`. A `Cli` error prints through clap as
-`CliError::report()` does now; any other is turned into an
-`eyre::Report` and printed `sandpad: {report:#}`. Then
-`std::process::exit(error.exit_status())`.
+**`main`** is `fn main() -> ExitCode` (D2): `match sandpad::run()`. A
+usage error prints through clap, which picks the stream; any other is
+turned into an `eyre::Report` and printed `sandpad: {report:#}`. `main`
+returns the error's status. `CliError::report()` goes: `main` is its one
+caller's replacement.
 
 **`CliError`** keeps its two variants and is derived:
 `#[error(transparent)] Arguments(#[from] clap::Error)` and
@@ -64,9 +65,8 @@ returned has not replaced the process.
 **The ban on `context`**: a `clippy.toml` with `disallowed-methods` for
 `eyre::WrapErr::context` and `::with_context`.
 
-**Binary size**: the release binary is measured before and after and the
-two figures are written here when the phase opens (0.3.0: 1,263,384
-bytes).
+**Binary size**: the release binary is 1,320,728 bytes with `thiserror`
+and `eyre`, against 1,263,384 for 0.3.0 — 57,344 bytes more, 4.5%.
 
 ## Risks / Trade-offs
 

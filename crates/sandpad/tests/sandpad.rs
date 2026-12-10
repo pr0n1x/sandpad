@@ -605,6 +605,26 @@ fn own_shows_the_named_files_as_the_caller_s() {
 }
 
 #[test]
+fn a_run_that_fails_after_mounting_the_layers_unmounts_them() {
+    require!(have("fuse-overlayfs"), "fuse-overlayfs is not installed");
+    let s = Scratch::new("fail-unmounts");
+    let o = s
+        .sandpad()
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["--root", "-b"])
+        .arg(s.box_dir())
+        .arg("true")
+        .output()
+        .expect("runs sandpad");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "sandpad: XDG_RUNTIME_DIR is not set\n"
+    );
+    assert_eq!(mounts_under(&s.box_dir()), 0, "the layers are released");
+}
+
+#[test]
 fn system_layer_lifecycle() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     require!(have("fuse-overlayfs"), "fuse-overlayfs is not installed");

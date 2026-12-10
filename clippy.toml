@@ -1,0 +1,6 @@
+# Errors are built in the open (.agents/skills/rust-errors): eyre adds text
+# with wrap_err.
+disallowed-methods = [
+    { path = "eyre::WrapErr::context", reason = "use wrap_err" },
+    { path = "eyre::WrapErr::with_context", reason = "use wrap_err_with" },
+]

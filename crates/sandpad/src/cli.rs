@@ -5,13 +5,13 @@ use crate::util::{absolute, realpath_e, realpath_m};
 use clap::{error::ErrorKind, CommandFactory, FromArgMatches, Parser};
 use std::path::PathBuf;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CliError {
-    Arguments(clap::Error),
+    #[error(transparent)]
+    Arguments(#[from] clap::Error),
     /// A -w/-W/-r directory that doesn't exist.
-    BindNotFound {
-        dir: String,
-    },
+    #[error("bind dir not found: {dir}")]
+    BindNotFound { dir: String },
 }
 
 impl CliError {
@@ -25,19 +25,6 @@ impl CliError {
         match self {
             CliError::Arguments(error) => error.exit_code(),
             CliError::BindNotFound { .. } => 1,
-        }
-    }
-
-    /// Clap directs help/version to stdout and errors to stderr.
-    pub fn report(&self) {
-        match self {
-            CliError::Arguments(error) => {
-                // clap picks the stream: stdout for --help, stderr for a mistake
-                if let Err(e) = error.print() {
-                    eprintln!("sandpad: {e}");
-                }
-            }
-            CliError::BindNotFound { dir } => eprintln!("sandpad: bind dir not found: {dir}"),
         }
     }
 }

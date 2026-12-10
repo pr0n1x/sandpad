@@ -21,24 +21,61 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
-use util::{die, home, output, realpath_e, realpath_m, warn, which};
+use util::{home, output, realpath_e, realpath_m, warn, which};
 
-/// The `sandpad` command, on the process arguments; exits with the app's status.
-pub fn run() {
-    let argv: Vec<String> = std::env::args().collect();
-    let opts = match cli::parse(argv.into_iter().skip(1).collect()) {
-        Ok(o) => o,
-        Err(e) => {
-            e.report();
-            std::process::exit(e.exit_status_code())
+/// How a run fails before the app has a status of its own.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error(transparent)]
+    Cli(#[from] cli::CliError),
+    #[error("no X11 socket at {path}")]
+    NoX11Socket { path: PathBuf },
+    #[error("app not found: {name}")]
+    AppNotFound { name: String },
+    #[error("--snap: there is no /snap here")]
+    NoSnap,
+    #[error("XDG_RUNTIME_DIR is not set")]
+    NoRuntimeDir,
+    #[error("--detach: no running sandbox to leave the app in; with -Z one is started for it")]
+    DetachNothing,
+    #[error("cannot open {path}")]
+    Open {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("fork")]
+    Fork { source: std::io::Error },
+    #[error("the sandbox didn't start\n{said}")]
+    SandboxNotStarted { said: String },
+    #[error("cannot run bwrap")]
+    Bwrap { source: std::io::Error },
+    #[error("waiting for bwrap")]
+    WaitBwrap { source: std::io::Error },
+}
+
+impl RunError {
+    /// A usage error has the status clap gives it; any other failure 1.
+    pub fn exit_status(&self) -> ExitCode {
+        match self {
+            RunError::Cli(error) => exit_status(error.exit_status_code()),
+            _ => ExitCode::FAILURE,
         }
-    };
-    let bound = opts.binds().unwrap_or_else(|e| {
-        e.report();
-        std::process::exit(e.exit_status_code())
-    });
+    }
+}
+
+/// A status as the system keeps it: its low eight bits.
+fn exit_status(code: i32) -> ExitCode {
+    ExitCode::from(code.to_le_bytes()[0])
+}
+
+/// The `sandpad` command, on the process arguments: the app's status, or
+/// why there is none.
+pub fn run() -> Result<ExitCode, RunError> {
+    let argv: Vec<String> = std::env::args().collect();
+    let opts = cli::parse(argv.into_iter().skip(1).collect())?;
+    let bound = opts.binds()?;
     let own = opts.own();
     let home = home();
     let mut args: Vec<OsString> = Vec::new();
@@ -106,7 +143,7 @@ pub fn run() {
             .map(|m| m.file_type().is_socket())
             .unwrap_or(false)
         {
-            die(1, format!("no X11 socket at {}", sock.display()));
+            return Err(RunError::NoX11Socket { path: sock });
         }
         x11_args.extend([
             "--ro-bind".into(),
@@ -194,7 +231,7 @@ pub fn run() {
     // `sandpad /usr/bin/ping` run the same binary and (with -a) share a box
     let (app, app_args): (Option<PathBuf>, Vec<String>) = match opts.cmd.split_first() {
         Some((name, rest)) => {
-            let p = which(name).unwrap_or_else(|| die(1, format!("app not found: {name}")));
+            let p = which(name).ok_or_else(|| RunError::AppNotFound { name: name.clone() })?;
             let p = if p.is_absolute() {
                 p
             } else {
@@ -226,7 +263,7 @@ pub fn run() {
     let mut snap_args: Vec<OsString> = Vec::new();
     if snap {
         if !Path::new("/snap").is_dir() {
-            die(1, "--snap: there is no /snap here");
+            return Err(RunError::NoSnap);
         }
         push(&mut snap_args, &["--ro-bind", "/snap", "/snap"]);
         if !uid0 {
@@ -322,7 +359,7 @@ pub fn run() {
     if opts.reset {
         boxdir::reset_system(&bx);
         if app.is_none() {
-            return;
+            return Ok(ExitCode::SUCCESS);
         }
     }
     let app = app.expect("an app to run");
@@ -375,9 +412,7 @@ pub fn run() {
         }
     }
 
-    let runtime = PathBuf::from(
-        std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| die(1, "XDG_RUNTIME_DIR is not set")),
-    );
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or(RunError::NoRuntimeDir)?);
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
     let h = |rel: &str| home.join(rel).into_os_string();
 
@@ -674,48 +709,44 @@ pub fn run() {
     let named = opts.zygote.as_deref().map(|name| (name, shape.as_slice()));
     let nested = !app_wrap.is_empty();
     // the command in a sandbox that is up, instead of a sandbox of its own
-    let join =
-        |target: join::Target, terminal: Option<tty::Terminal>, cleanup: Option<Cleanup>| -> ! {
-            // what of the bwrap command line concerns the command itself
-            let mut env: Vec<join::EnvEdit> = Vec::new();
-            let mut caps: Vec<String> = Vec::new();
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if a == "--setenv" {
-                    if let (Some(k), Some(v)) = (it.next(), it.next()) {
-                        env.push(join::EnvEdit::Set(k.clone(), v.clone()));
-                    }
-                } else if a == "--unsetenv" {
-                    if let Some(k) = it.next() {
-                        env.push(join::EnvEdit::Unset(k.clone()));
-                    }
-                } else if a == "--cap-add" {
-                    if let Some(c) = it.next() {
-                        caps.push(c.to_string_lossy().into_owned());
-                    }
+    let join = |target: join::Target, terminal: Option<tty::Terminal>, cleanup: Option<Cleanup>| {
+        // what of the bwrap command line concerns the command itself
+        let mut env: Vec<join::EnvEdit> = Vec::new();
+        let mut caps: Vec<String> = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--setenv" {
+                if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                    env.push(join::EnvEdit::Set(k.clone(), v.clone()));
+                }
+            } else if a == "--unsetenv" {
+                if let Some(k) = it.next() {
+                    env.push(join::EnvEdit::Unset(k.clone()));
+                }
+            } else if a == "--cap-add" {
+                if let Some(c) = it.next() {
+                    caps.push(c.to_string_lossy().into_owned());
                 }
             }
-            let chdir = opts.start_dir();
-            let chdir = chdir.as_deref();
-            let code = join::run(&target, &app, &app_args, &env, chdir, opts.joining(), &caps);
-            drop(terminal);
-            drop(cleanup);
-            std::process::exit(code)
-        };
+        }
+        let chdir = opts.start_dir();
+        let chdir = chdir.as_deref();
+        let code = join::run(&target, &app, &app_args, &env, chdir, opts.joining(), &caps);
+        drop(terminal);
+        drop(cleanup);
+        exit_status(code)
+    };
     if let Some(target) = registry
         .as_ref()
         .and_then(|r| r.find(nested, &needs, named, Duration::from_secs(5)))
     {
         drop(registry); // the lock: others may look while we run
-        join(target, terminal, Some(cleanup))
+        return Ok(join(target, terminal, Some(cleanup)));
     }
     // --detach: only a command that joins can be left behind; this run
     // would be the sandbox, and gone with it
     if opts.joining() == Joining::Detached && !daemon {
-        die(
-            1,
-            "--detach: no running sandbox to leave the app in; with -Z one is started for it",
-        );
+        return Err(RunError::DetachNothing);
     }
     // -Z: the sandbox is a daemon's, forked here, and this run joins it
     // like the ones after it. What a run undoes when it ends, the terminal
@@ -725,13 +756,17 @@ pub fn run() {
     match (registry.as_mut(), daemon) {
         (Some(r), true) => {
             let prepared = r.daemon(&provides);
-            let log = fs::File::create(&prepared.log)
-                .unwrap_or_else(|e| die(1, format!("cannot open {}: {e}", prepared.log.display())));
+            let log = fs::File::create(&prepared.log).map_err(|source| RunError::Open {
+                path: prepared.log.clone(),
+                source,
+            })?;
             // SAFETY: no other thread exists yet; each side goes on with
             // what is its own
             let pid = unsafe { libc::fork() };
             if pid < 0 {
-                die(1, format!("fork: {}", std::io::Error::last_os_error()));
+                return Err(RunError::Fork {
+                    source: std::io::Error::last_os_error(),
+                });
             }
             if pid > 0 {
                 std::mem::forget(cleanup);
@@ -741,10 +776,12 @@ pub fn run() {
                 // gone before it is up: the entry is stale, the wait over
                 let Some(target) = r.find(nested, &needs, named, Duration::from_secs(60)) else {
                     let said = fs::read_to_string(&prepared.log).unwrap_or_default();
-                    die(1, format!("the sandbox didn't start\n{}", said.trim_end()))
+                    return Err(RunError::SandboxNotStarted {
+                        said: said.trim_end().to_string(),
+                    });
                 };
                 drop(registry);
-                join(target, terminal, None)
+                return Ok(join(target, terminal, None));
             }
             // the daemon: of no terminal and no session but its own, so it
             // outlives the first run and keeps none of its descriptors (a
@@ -753,7 +790,10 @@ pub fn run() {
             let null = fs::OpenOptions::new()
                 .read(true)
                 .open("/dev/null")
-                .unwrap_or_else(|e| die(1, format!("cannot open /dev/null: {e}")));
+                .map_err(|source| RunError::Open {
+                    path: "/dev/null".into(),
+                    source,
+                })?;
             // SAFETY: plain syscalls on descriptors of our own
             unsafe {
                 libc::setsid();
@@ -807,13 +847,13 @@ pub fn run() {
         None => {
             if cleanup.is_empty() && terminal.is_none() && keep.is_none() {
                 // nothing to clean up afterwards: become bwrap
-                let err = Command::new("bwrap")
+                let source = Command::new("bwrap")
                     .args(&args)
                     .args(&last_wrap)
                     .arg(&app)
                     .args(&app_args)
                     .exec();
-                die(1, format!("cannot run bwrap: {err}"))
+                return Err(RunError::Bwrap { source });
             }
             let mut child = Command::new("bwrap")
                 .args(&args)
@@ -822,7 +862,7 @@ pub fn run() {
                 .arg(&app)
                 .args(&app_args)
                 .spawn()
-                .unwrap_or_else(|e| die(1, format!("cannot run bwrap: {e}")));
+                .map_err(|source| RunError::Bwrap { source })?;
             drop(data_fds); // bwrap has them
             net::forward_signals_to(&child);
             if let Some(keep) = keep {
@@ -831,7 +871,7 @@ pub fn run() {
             net::exit_code(
                 child
                     .wait()
-                    .unwrap_or_else(|e| die(1, format!("waiting for bwrap: {e}"))),
+                    .map_err(|source| RunError::WaitBwrap { source })?,
             )
         }
         Some(pipes) => net::run(
@@ -853,7 +893,7 @@ pub fn run() {
     };
     drop(terminal);
     drop(cleanup);
-    std::process::exit(code);
+    Ok(exit_status(code))
 }
 
 /// Where a list of bwrap bind options mounts things: the destination of
