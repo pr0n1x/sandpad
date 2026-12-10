@@ -7,7 +7,7 @@ calls of `die` and 14 direct exits across its modules, against 17
 functions that return a `Result`. A failure is decided where it happens,
 so no caller can add context, choose between stopping and going on, or
 let cleanup run. The one error type in the workspace is `CliError`,
-written by hand. [ban-discarded-results](../ban-discarded-results/)
+written by hand. [ban-discarded-results](../archive/2026-12-10-ban-discarded-results/)
 removed the dropped results and left this shape in place: its `or_warn`
 helper and its `die` for the `--snap` limit are the old style applied
 once more.
