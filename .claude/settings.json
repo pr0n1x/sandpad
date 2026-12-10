@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/worktree-sibling-create.sh",
+            "timeout": 120,
+            "statusMessage": "Creating worktree in the sibling <project>-worktrees/"
+          }
+        ]
+      }
+    ]
+  }
+}

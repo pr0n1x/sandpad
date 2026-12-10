@@ -1,3 +1,12 @@
 .idea
 .vscode
 target/
+
+# Scratch space of a checkout (workdir/tmp/<task>/).
+/workdir/
+
+__pycache__/
+
+# Claude Code / Codex: machine-local settings
+.claude/settings.local.json
+.codex/config.toml

@@ -1,0 +1,69 @@
+schema: spec-driven-decisions
+
+context: |
+  Conventions are in AGENTS.md; the architecture in brief is in
+  ARCHITECTURE.md, stated as it stands; PLAN.md is the implementation
+  plan - what gets built, in what order, what is left - and holds no
+  design. A change that alters any of them says so in its design.
+  README.md, ARCHITECTURE.md and PLAN.md never carry a decision in
+  the SDD sense (date, who decided, alternatives, supersession,
+  "dropped"/"resolved on" notes): that lives in decision-log.md only, and
+  a doc at most links to the change that settled it.
+  openspec/specs/ holds the behaviour requirements, of one part and
+  between parts alike; a requirement may lead the code, and PLAN.md says
+  what is built. README.md is the user documentation: what the options do,
+  as the program runs; ARCHITECTURE.md says how it works inside. The archive is history: nothing a later change needs for its
+  work has its only copy there. A change's decision-log.md is the record of
+  why it is done this way: every decision, who made it, what was rejected.
+  A decision log is read by entry, never whole: `just decisions <change>`
+  lists its entries with their status and `just decision <change> <id>...`
+  prints the ones named; design.md is the current state.
+  The schema spec-driven-decisions in openspec/schemas/ defines it. README.md
+  and ARCHITECTURE.md are source code: they change in the same task branch
+  and commit as the code they describe, when a task is implemented, never as
+  a planning artifact or a follow-up.
+  How a change moves through branches, worktrees and commits is
+  agents/task-workflow.md; every artifact follows it. This project's values
+  for it: the base branch is main, and work lands on it; worktrees
+  live in the sibling ../sandpad-worktrees/.
+  Change names are verb-led kebab-case and unnumbered (add-screen-portal).
+  Capability paths are flat and name a lasting behaviour, never the work
+  that introduced it.
+
+rules:
+  proposal:
+    - A follow-up or fix names and links its parent change under "Why".
+    - '"What Changes" names the documentation the change edits: a change that alters an option, its behaviour or its output updates README.md; ARCHITECTURE.md appears only when the architecture changes or an open question is answered, PLAN.md when a phase is added, reordered or finished.'
+    - 'A design change says so under "What Changes" and lists the children it captures, the relation specs it writes and the interface definitions it adds (agents/task-workflow.md, "Design changes").'
+  design:
+    - '"Non-Goals" is the change''s out-of-scope list; state it even when short.'
+    - The design cites decision-log.md entries by id and restates neither their rationale nor their alternatives.
+    - 'A design that revises ARCHITECTURE.md, PLAN.md or README.md writes the resulting state into them, never the decision: no date, no "decided by", no rejected alternatives, no "dropped"/"resolved on" note; at most a link to the change.'
+    - 'A design change''s design ends with a map of its sections to the homes they were written to: a relation spec, a child''s design.md, an interface definition under api/, ARCHITECTURE.md or PLAN.md. A child''s design states its own part and points at the relation specs and the design change''s entries; it restates neither.'
+  decision-log:
+    - Date every entry (YYYY-MM-DD) and number it D1, D2, ... within the change.
+    - Record each question together with its answer as an entry once it is settled, so the discussion survives the session.
+    - '"Decided by" names the user when the user settled it and marks an agent''s choice as an assumption to confirm at review; never present an assumption as the user''s decision.'
+    - Never edit an accepted entry; a changed decision is a new entry and the old one's Status becomes "superseded by D<n>".
+    - Before appending, survey the log with `just decisions <change>` and open the entries the new one supersedes with `just decision <change> <id>...`; do not read the log whole.
+  specs:
+    - Requirements describe observable behaviour, never the implementation.
+    - 'A spec of how several parts relate is a capability named for the relation, never for one part; its requirements state behaviour observable at the boundary between the parts.'
+    - Do not specify what a dependency itself guarantees (a database CHECK, an FK cascade).
+  tasks:
+    - When the change is split across agents, write one group per subtask; the group heading names the subtask, the tree it owns, its wave, and its branch task/<change>/<subtask>.
+    - Subtasks whose owned trees overlap go into different waves.
+    - Each subtask includes the edits to README.md and ARCHITECTURE.md that its owned tree calls for, with a verification clause (the doc matches the code it describes), so the doc lands in the same branch as the code.
+    - The last group is verification - `just p` green, plus any proof on a running sandbox the change needs.
+
+operations:
+  apply:
+    guidance:
+      - Follow agents/task-workflow.md for branches, worktrees and commits.
+      - Create a task worktree with `just task-worktree <change> <subtask>`.
+      - README.md and ARCHITECTURE.md are source code. A task that changes an option, its behaviour or its output updates README.md in the same commit, and ARCHITECTURE.md when what happens inside changes; a subtask is not finished while a doc describes the old code.
+      - A decision made while implementing is appended to decision-log.md before the task it affects is ticked; an assumption the user overturns becomes a superseding entry.
+      - Work from design.md, the interface definitions and tasks.md; never read a decision-log.md whole. Open an entry by the id the design cites with `just decision <change> <id>...`, together with the later entries its Status names; `just decisions <change>` lists a log's entries.
+  archive:
+    guidance:
+      - Archive only on a base branch, as part of the task's final commit after the user's review.

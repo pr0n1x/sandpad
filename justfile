@@ -10,6 +10,9 @@ alias r := release
 help:
     @just --list
 
+import 'just/git.just'
+import 'just/spec.just'
+
 lint: lint-fmt lint-clippy machete
 
 lint-clippy:
@@ -36,7 +39,8 @@ test:
     @echo "Running cargo test"
     CARGO_WORKSPACE_PATH="{{justfile_directory()}}" cargo t
 
-prepare: check lint test
+# The chain every commit must pass (aliased to `just p`).
+prepare: check lint test spec-check
 
 build:
     @echo "Building debug"
