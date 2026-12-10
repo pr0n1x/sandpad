@@ -42,6 +42,14 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   gets its own generated command syntax (`/opsx-propose` in opencode,
   `/opsx:propose` in Claude Code). They are never edited by hand and never
   symlinked between agents.
+- A review of one agent's work by the other harness runs through the
+  `review-loop` skill: Claude Code and Codex take turns appending to the
+  change's review log, `review-log.md` beside its `decision-log.md`, which
+  holds the findings and the answers and names whose move it is. Each turn
+  is a commit on a task branch, so the history reads work → review → fix →
+  review. The user starts it in Claude Code; like a decision log the
+  review log is append-only and read by entry — `just reviews <change>`
+  lists it, `just review <change> <id>...` prints the ones named.
 
 ## Code & architecture
 
