@@ -22,8 +22,10 @@ name = "sandpad-askroot-dialog"
 path = "src/bin/dialog.rs"
 
 [dependencies]
+eyre.workspace = true
 libc.workspace = true
 iced.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

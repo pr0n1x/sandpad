@@ -137,7 +137,8 @@ process's exit ([How a run fails](#how-a-run-fails)).
 
 A failure travels up as a value. Each module boundary has one error enum
 — `CliError`, `BoxError` (`boxdir`, `owned`), `JoinError`,
-`NetError` (`net`, `unroot`), `AskError` in `sandpad-askroot` — and
+`NetError` (`net`, `unroot`), `RootError` (`askroot`, around
+`sandpad-askroot`'s `AskError`) — and
 a function that can fail returns its module's. `owned` returns `BoxError`
 too: what `--own` names is part of preparing the box. `run()` returns
 `Result<ExitCode, RunError>`, where `RunError` holds the failures of
@@ -531,6 +532,21 @@ sudo cmd
 - the **runner** (`askroot.rs`) enters the sandbox the way a joined command
   does, but stays in the sandbox's first user namespace, where your uid is
   0, and runs the command on the shim's descriptors.
+
+How it fails. Setting `-p root` up — finding the shim, listening on the
+socket — is part of the run: `askroot::RootError` reaches `main` like any
+module's error, `sandpad: -p root: <cause>`, status 1. Once the sandbox
+runs, a request that fails does not end it. The server thread turns the
+error — the dialog that cannot run or answers neither `approve` nor
+`deny`, a request it cannot read, a runner that cannot fork — into the
+reply's text, the chain on one line, and prints it as
+`sandpad: askroot: <text>`; the shim prints `sudo: <text>` (or `pkexec:`,
+`su:`) and exits 1, as it does for a denial, a command line the real
+program would refuse, or a socket it cannot reach. The shim and the dialog
+are binaries of their own: their `main` prints one line, the dialog then
+`deny`, and picks the status. The runner's forked child reports for itself
+on the shim's stderr and exits 125 when it cannot get into the sandbox,
+127 when the command cannot start.
 
 ## Devices (`-p usb`, `-p camera`)
 

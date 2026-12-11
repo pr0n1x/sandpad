@@ -1348,6 +1348,46 @@ fn root_permission_asks_the_host_and_runs_the_command_as_root() {
     assert!(stderr(&o).contains("denied"), "{}", stderr(&o));
 }
 
+#[test]
+fn a_failed_root_request_is_one_line_and_status_1() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    require!(have("fuse-overlayfs"), "fuse-overlayfs is not installed");
+    require!(
+        have("nsenter") && have("unshare"),
+        "nsenter/unshare missing"
+    );
+    let s = Scratch::new("askroot-fails");
+    let dialog = s.dir.join("no-dialog");
+    let o = s
+        .sandpad()
+        .env("SANDPAD_ASKROOT_DIALOG", &dialog)
+        .args(["-p", "root", "-b"])
+        .arg(s.box_dir())
+        .args([
+            "sh",
+            "-c",
+            "sudo id -u; echo $?; sudo; echo $?; su -x; echo $?",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lines(&o), ["1", "1", "1"]);
+    let said = stderr(&o);
+    let missing = format!(
+        "cannot run {}: No such file or directory (os error 2)",
+        dialog.display()
+    );
+    let said: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        said,
+        [
+            format!("sandpad: askroot: {missing}"),
+            format!("sudo: {missing}"),
+            "usage: sudo [options] command [args...]".into(),
+            "su: unknown option -x".into(),
+        ],
+    );
+}
+
 /// Whether a TCP connect to the host's 127.0.0.1:`port` succeeds.
 fn connects(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(

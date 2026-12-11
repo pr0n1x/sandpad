@@ -29,7 +29,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 
 /// The socket's name under `$XDG_RUNTIME_DIR` inside the sandbox.
@@ -40,6 +40,58 @@ pub const SHIM: &str = "sandpad-askroot-shim";
 pub const DIALOG: &str = "sandpad-askroot-dialog";
 /// Set on the host, this runs instead of the dialog binary (tests).
 pub const DIALOG_ENV: &str = "SANDPAD_ASKROOT_DIALOG";
+
+/// How a request fails: on the socket between the shim and the server, or
+/// in the dialog.
+#[derive(Debug, thiserror::Error)]
+pub enum AskError {
+    #[error("cannot connect to {path}")]
+    Connect { path: PathBuf, source: io::Error },
+    #[error("cannot send the request")]
+    Send { source: io::Error },
+    #[error("cannot read the reply")]
+    Receive { source: io::Error },
+    #[error("the server hung up without an answer")]
+    NoAnswer,
+    #[error("unknown reply kind {kind}")]
+    UnknownReply { kind: u8 },
+    #[error("cannot listen on {path}")]
+    Bind { path: PathBuf, source: io::Error },
+    #[error("bad request")]
+    ReadRequest { source: io::Error },
+    #[error("bad request: expected three descriptors")]
+    Descriptors,
+    #[error("bad request: expected a length")]
+    NoLength,
+    #[error("bad request: too large")]
+    TooLarge,
+    /// A helper binary, the shim or the dialog, is not where
+    /// [`helper_binary`] looks.
+    #[error("{name} not found next to sandpad, in {LIBEXEC} or on PATH")]
+    NoHelper { name: &'static str },
+    #[error("cannot run {path}")]
+    RunDialog { path: PathBuf, source: io::Error },
+    #[error("{path}")]
+    WritePrompt { path: PathBuf, source: io::Error },
+    #[error("{path}")]
+    WaitDialog { path: PathBuf, source: io::Error },
+    #[error("{path}: {status} (answered {answer:?})")]
+    Answer {
+        path: PathBuf,
+        status: ExitStatus,
+        answer: String,
+    },
+}
+
+/// A command line the program the shim stands in for would refuse too;
+/// the text is that program's, without its name.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum ParseError {
+    #[error("{option} is not supported in the sandbox")]
+    Unsupported { option: String },
+    #[error("unknown option {option}")]
+    UnknownOption { option: String },
+}
 
 // --- the command line of sudo and pkexec -----------------------------------
 
@@ -64,7 +116,7 @@ pub struct Invocation {
 
 /// sudo's options: the ones that take a value are skipped with it, the
 /// rest alone; `--` or the first non-option starts the command.
-pub fn parse_sudo(args: &[String]) -> Result<Invocation, String> {
+pub fn parse_sudo(args: &[String]) -> Result<Invocation, ParseError> {
     let mut inv = Invocation::default();
     let mut i = 0;
     while i < args.len() {
@@ -97,7 +149,9 @@ pub fn parse_sudo(args: &[String]) -> Result<Invocation, String> {
                     }
                 }
                 "help" | "version" => {
-                    return Err(format!("sudo: --{name} is not supported in the sandbox"))
+                    return Err(ParseError::Unsupported {
+                        option: format!("--{name}"),
+                    })
                 }
                 _ => {} // --askpass, --non-interactive, --set-home...
             }
@@ -131,7 +185,11 @@ pub fn parse_sudo(args: &[String]) -> Result<Invocation, String> {
                         }
                         j = chars.len();
                     }
-                    'V' => return Err("sudo: -V is not supported in the sandbox".into()),
+                    'V' => {
+                        return Err(ParseError::Unsupported {
+                            option: "-V".into(),
+                        })
+                    }
                     _ => {} // A n S H k K b e
                 }
             }
@@ -145,7 +203,7 @@ pub fn parse_sudo(args: &[String]) -> Result<Invocation, String> {
 }
 
 /// pkexec's: `--user USER`, flags without values, then the command.
-pub fn parse_pkexec(args: &[String]) -> Result<Invocation, String> {
+pub fn parse_pkexec(args: &[String]) -> Result<Invocation, ParseError> {
     let mut inv = Invocation::default();
     let mut i = 0;
     while i < args.len() {
@@ -157,9 +215,7 @@ pub fn parse_pkexec(args: &[String]) -> Result<Invocation, String> {
                 i += 1;
             }
             "--disable-internal-agent" | "--keep-cwd" => {}
-            "--help" | "--version" => {
-                return Err(format!("pkexec: {a} is not supported in the sandbox"))
-            }
+            "--help" | "--version" => return Err(ParseError::Unsupported { option: a.clone() }),
             s if s.starts_with("--user=") => inv.user = Some(s["--user=".len()..].to_string()),
             _ => {
                 i -= 1;
@@ -178,7 +234,7 @@ pub fn parse_pkexec(args: &[String]) -> Result<Invocation, String> {
 /// stdin, so stdin is left to the shell. `-l`/`-` sets a login shell,
 /// `-m`/`-p` keeps the environment, `-s SHELL` the shell; the user is
 /// root unless named.
-pub fn parse_su(args: &[String]) -> Result<Invocation, String> {
+pub fn parse_su(args: &[String]) -> Result<Invocation, ParseError> {
     let mut inv = Invocation::default();
     let mut command: Option<String> = None;
     let mut shell = "/bin/sh".to_string();
@@ -215,9 +271,15 @@ pub fn parse_su(args: &[String]) -> Result<Invocation, String> {
                 }
                 "fast" | "pty" | "no-pty" => {}
                 "help" | "version" => {
-                    return Err(format!("su: --{name} is not supported in the sandbox"))
+                    return Err(ParseError::Unsupported {
+                        option: format!("--{name}"),
+                    })
                 }
-                _ => return Err(format!("su: unknown option --{name}")),
+                _ => {
+                    return Err(ParseError::UnknownOption {
+                        option: format!("--{name}"),
+                    })
+                }
             }
             continue;
         }
@@ -246,8 +308,16 @@ pub fn parse_su(args: &[String]) -> Result<Invocation, String> {
                         j = chars.len();
                     }
                     'f' | 'P' => {}
-                    'h' | 'V' => return Err(format!("su: -{c} is not supported in the sandbox")),
-                    _ => return Err(format!("su: unknown option -{c}")),
+                    'h' | 'V' => {
+                        return Err(ParseError::Unsupported {
+                            option: format!("-{c}"),
+                        })
+                    }
+                    _ => {
+                        return Err(ParseError::UnknownOption {
+                            option: format!("-{c}"),
+                        })
+                    }
                 }
             }
             continue;
@@ -441,9 +511,9 @@ impl Reply {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Result<Reply, String> {
+    fn decode(bytes: &[u8]) -> Result<Reply, AskError> {
         if bytes.len() < 5 {
-            return Err("the server hung up without an answer".into());
+            return Err(AskError::NoAnswer);
         }
         let status = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let msg = String::from_utf8_lossy(&bytes[5..]).into_owned();
@@ -451,7 +521,7 @@ impl Reply {
             0 => Ok(Reply::Exited(status)),
             1 => Ok(Reply::Denied),
             2 => Ok(Reply::Error(msg)),
-            k => Err(format!("unknown reply kind {k}")),
+            kind => Err(AskError::UnknownReply { kind }),
         }
     }
 }
@@ -460,15 +530,21 @@ impl Reply {
 
 /// Send the request, with this process's stdin, stdout and stderr for the
 /// command to use, and wait for the reply.
-pub fn request(socket: &Path, req: &Request) -> io::Result<Reply> {
-    let (_dir, short) = short_path(socket)?;
-    let mut sock = UnixStream::connect(short)?;
+pub fn request(socket: &Path, req: &Request) -> Result<Reply, AskError> {
+    let connect = |source| AskError::Connect {
+        path: socket.to_path_buf(),
+        source,
+    };
+    let (_dir, short) = short_path(socket).map_err(connect)?;
+    let mut sock = UnixStream::connect(short).map_err(connect)?;
     let payload = req.encode();
-    send_with_fds(&sock, &(payload.len() as u32).to_le_bytes(), &[0, 1, 2])?;
-    sock.write_all(&payload)?;
+    send_with_fds(&sock, &(payload.len() as u32).to_le_bytes(), &[0, 1, 2])
+        .and_then(|()| sock.write_all(&payload))
+        .map_err(|source| AskError::Send { source })?;
     let mut reply = Vec::new();
-    sock.read_to_end(&mut reply)?;
-    Reply::decode(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    sock.read_to_end(&mut reply)
+        .map_err(|source| AskError::Receive { source })?;
+    Reply::decode(&reply)
 }
 
 // --- the server ----------------------------------------------------------------
@@ -529,8 +605,12 @@ impl Prompt {
     }
 }
 
+/// Why a [`Runner`] could not run the command: the caller's own error. The
+/// server sends its text, sources included, to the shim.
+pub type RunnerError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Runs an approved command on the shim's descriptors; its exit status.
-pub type Runner = dyn Fn(&Request, Stdio) -> Result<i32, String> + Send + Sync;
+pub type Runner = dyn Fn(&Request, Stdio) -> Result<i32, RunnerError> + Send + Sync;
 
 /// The host side of the socket.
 pub struct Server {
@@ -539,19 +619,24 @@ pub struct Server {
 
 impl Server {
     /// Listen at `path`, replacing a stale socket there.
-    pub fn bind(path: &Path) -> io::Result<Server> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let (_dir, short) = short_path(path)?;
-        Ok(Server {
-            listener: UnixListener::bind(short)?,
-        })
+    pub fn bind(path: &Path) -> Result<Server, AskError> {
+        let listen = || -> io::Result<UnixListener> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let (_dir, short) = short_path(path)?;
+            UnixListener::bind(short)
+        };
+        let listener = listen().map_err(|source| AskError::Bind {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Server { listener })
     }
 
     /// Serve until the process ends, in a thread of its own: each request
@@ -562,11 +647,11 @@ impl Server {
         std::thread::spawn(move || {
             for stream in self.listener.incoming() {
                 match stream {
-                    Ok(s) => {
+                    Ok(stream) => {
                         let ctx = ctx.clone();
-                        std::thread::spawn(move || handle(&ctx, s));
+                        std::thread::spawn(move || handle(&ctx, stream));
                     }
-                    Err(e) => eprintln!("sandpad: askroot: accept: {e}"),
+                    Err(error) => eprintln!("sandpad: askroot: accept: {error}"),
                 }
             }
         });
@@ -583,26 +668,44 @@ struct Context {
 fn handle(ctx: &Context, stream: UnixStream) {
     let reply = match receive(&stream) {
         Ok((req, stdio)) => decide_and_run(ctx, &req, stdio),
-        Err(e) => Reply::Error(format!("bad request: {e}")),
+        Err(error) => Reply::Error(one_line(&error)),
     };
-    if let Reply::Error(e) = &reply {
-        eprintln!("sandpad: askroot: {e}");
+    if let Reply::Error(message) = &reply {
+        eprintln!("sandpad: askroot: {message}");
     }
     let sent = (&stream)
         .write_all(&reply.encode())
         .and_then(|()| stream.shutdown(std::net::Shutdown::Both));
-    if let Err(e) = sent {
+    if let Err(error) = sent {
         use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
         // a shim that is gone already has nobody waiting for the reply
-        if !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected) {
-            eprintln!("sandpad: askroot: the reply was not delivered: {e}");
+        if !matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected) {
+            eprintln!("sandpad: askroot: the reply was not delivered: {error}");
         }
     }
 }
 
-fn receive(stream: &UnixStream) -> io::Result<(Request, Stdio)> {
+/// An error and its sources on one line, joined with `: ` as a binary's
+/// `main` prints a report: a reply's text crosses the socket as a string.
+fn one_line(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
+}
+
+/// The largest length a request may announce: far more than any command
+/// line and environment, little enough to allocate.
+const MAX_REQUEST: usize = 1 << 20;
+
+fn receive(stream: &UnixStream) -> Result<(Request, Stdio), AskError> {
     let mut header = [0u8; 4];
-    let (n, fds) = recv_with_fds(stream, &mut header, 3)?;
+    let (n, fds) =
+        recv_with_fds(stream, &mut header, 3).map_err(|source| AskError::ReadRequest { source })?;
     // ours now, whatever happens next
     let mut files = fds
         .into_iter()
@@ -611,17 +714,19 @@ fn receive(stream: &UnixStream) -> io::Result<(Request, Stdio)> {
     let (Some(stdin), Some(stdout), Some(stderr), None) =
         (files.next(), files.next(), files.next(), files.next())
     else {
-        return Err(io::Error::other("expected three descriptors"));
+        return Err(AskError::Descriptors);
     };
     if n != 4 {
-        return Err(io::Error::other("expected a length"));
+        return Err(AskError::NoLength);
     }
     let len = u32::from_le_bytes(header) as usize;
-    if len > 1 << 20 {
-        return Err(io::Error::other("too large"));
+    if len > MAX_REQUEST {
+        return Err(AskError::TooLarge);
     }
     let mut payload = vec![0u8; len];
-    (&*stream).read_exact(&mut payload)?;
+    (&*stream)
+        .read_exact(&mut payload)
+        .map_err(|source| AskError::ReadRequest { source })?;
     Ok((
         Request::decode(&payload),
         Stdio {
@@ -641,45 +746,52 @@ fn decide_and_run(ctx: &Context, req: &Request, stdio: Stdio) -> Reply {
         command: req.command(),
     };
     match ask(&prompt) {
-        Err(e) => Reply::Error(e),
+        Err(error) => Reply::Error(one_line(&error)),
         Ok(false) => Reply::Denied,
         Ok(true) if req.argv.is_empty() => Reply::Exited(0),
         Ok(true) => match (ctx.run)(req, stdio) {
             Ok(status) => Reply::Exited(status),
-            Err(e) => Reply::Error(e),
+            Err(error) => Reply::Error(one_line(&*error)),
         },
     }
 }
 
 /// Show the dialog; true when approved.
-pub fn ask(prompt: &Prompt) -> Result<bool, String> {
+pub fn ask(prompt: &Prompt) -> Result<bool, AskError> {
     let dialog = match std::env::var_os(DIALOG_ENV) {
-        Some(d) => PathBuf::from(d),
-        None => helper_binary(DIALOG).ok_or_else(|| {
-            format!("{DIALOG} not found next to sandpad, in {LIBEXEC} or on PATH")
-        })?,
+        Some(path) => PathBuf::from(path),
+        None => helper_binary(DIALOG).ok_or(AskError::NoHelper { name: DIALOG })?,
     };
     let mut child = Command::new(&dialog)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", dialog.display()))?;
+        .map_err(|source| AskError::RunDialog {
+            path: dialog.clone(),
+            source,
+        })?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(prompt.to_text().as_bytes())
-            .map_err(|e| format!("{}: {e}", dialog.display()))?;
+            .map_err(|source| AskError::WritePrompt {
+                path: dialog.clone(),
+                source,
+            })?;
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("{}: {e}", dialog.display()))?;
+        .map_err(|source| AskError::WaitDialog {
+            path: dialog.clone(),
+            source,
+        })?;
     match String::from_utf8_lossy(&out.stdout).trim() {
         "approve" => Ok(true),
         "deny" => Ok(false),
-        other => Err(format!(
-            "{}: {} (answered {other:?})",
-            dialog.display(),
-            out.status
-        )),
+        other => Err(AskError::Answer {
+            path: dialog,
+            status: out.status,
+            answer: other.to_string(),
+        }),
     }
 }
 
@@ -883,7 +995,10 @@ mod tests {
         assert_eq!(inv.argv, s(&["/bin/bash", "-c", "ls"]));
         assert!(inv.preserve_env);
         assert_eq!(inv.user.as_deref(), Some("bob"));
-        assert!(parse_su(&s(&["-x"])).is_err());
+        assert_eq!(
+            parse_su(&s(&["-x"])).unwrap_err().to_string(),
+            "unknown option -x"
+        );
     }
 
     #[test]
@@ -922,7 +1037,7 @@ mod tests {
         for r in [Reply::Exited(7), Reply::Denied, Reply::Error("x y".into())] {
             assert_eq!(Reply::decode(&r.encode()).unwrap(), r);
         }
-        assert!(Reply::decode(b"").is_err());
+        assert!(matches!(Reply::decode(b""), Err(AskError::NoAnswer)));
     }
 
     #[test]
@@ -1001,11 +1116,11 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
             .join("tmp/sandpad-tests")
             .join(format!("askroot-{}", std::process::id()));
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
             assert_eq!(
-                e.kind(),
+                error.kind(),
                 std::io::ErrorKind::NotFound,
-                "{}: {e}",
+                "{}: {error}",
                 dir.display()
             );
         }

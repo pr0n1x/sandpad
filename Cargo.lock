@@ -6449,8 +6449,10 @@ dependencies = [
 name = "sandpad-askroot"
 version = "0.3.0"
 dependencies = [
+ "eyre",
  "iced",
  "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

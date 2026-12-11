@@ -2,7 +2,8 @@
 //! the `sandpad` process supervising a `-p root` sandbox, once per request.
 //! Closing the window denies.
 
-use std::io::Read;
+use std::io::{self, Read};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::keyboard::{self, key::Named, Key};
@@ -10,15 +11,50 @@ use iced::widget::{button, column, container, row, text};
 use iced::{window, Color, Element, Length, Size, Subscription, Task, Theme};
 use sandpad_askroot::Prompt;
 
-fn main() {
-    let mut text = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut text) {
-        eprintln!("sandpad-askroot-dialog: cannot read the prompt: {e}");
-        println!("deny");
-        std::process::exit(1);
+/// Why the dialog asked nobody.
+#[derive(Debug, thiserror::Error)]
+enum DialogError {
+    #[error("cannot read the prompt")]
+    Read { source: io::Error },
+    #[error(transparent)]
+    Window(#[from] iced::Error),
+}
+
+impl DialogError {
+    /// A prompt that cannot be read is a failed run. A window that cannot
+    /// be shown denies, as closing it does: the answer is given.
+    fn exit_status(&self) -> ExitCode {
+        match self {
+            DialogError::Read { .. } => ExitCode::FAILURE,
+            DialogError::Window(_) => ExitCode::SUCCESS,
+        }
     }
-    let approved = ask(Prompt::parse(&text));
-    println!("{}", if approved { "approve" } else { "deny" });
+}
+
+/// The answer is printed whatever happens: no answer would be read as a
+/// broken dialog, and anything but approval denies.
+fn main() -> ExitCode {
+    match run() {
+        Ok(approved) => {
+            println!("{}", if approved { "approve" } else { "deny" });
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let status = error.exit_status();
+            eprintln!("sandpad-askroot-dialog: {:#}", eyre::Report::new(error));
+            println!("deny");
+            status
+        }
+    }
+}
+
+/// Read the prompt and ask; true when approved.
+fn run() -> Result<bool, DialogError> {
+    let mut text = String::new();
+    io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|source| DialogError::Read { source })?;
+    ask(Prompt::parse(&text))
 }
 
 /// The answer outlives the runtime: stored where `ask` reads it back.
@@ -52,8 +88,8 @@ enum Message {
 }
 
 /// Show the window; true when approved. Must run on the main thread.
-fn ask(prompt: Prompt) -> bool {
-    let result = iced::application(move || Dialog::new(prompt.clone()), update, view)
+fn ask(prompt: Prompt) -> Result<bool, DialogError> {
+    iced::application(move || Dialog::new(prompt.clone()), update, view)
         .title("Sandbox root request")
         .subscription(|_| subscription())
         .window(window::Settings {
@@ -63,12 +99,8 @@ fn ask(prompt: Prompt) -> bool {
             level: window::Level::AlwaysOnTop,
             ..window::Settings::default()
         })
-        .run();
-    if let Err(e) = result {
-        eprintln!("sandpad-askroot-dialog: {e}");
-        return false;
-    }
-    APPROVED.load(Ordering::SeqCst)
+        .run()?;
+    Ok(APPROVED.load(Ordering::SeqCst))
 }
 
 fn subscription() -> Subscription<Message> {

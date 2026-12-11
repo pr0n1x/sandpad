@@ -23,9 +23,27 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sandpad_askroot::{helper_binary, Request, Runner, Server, Stdio, SHIM, SOCKET_NAME};
+use sandpad_askroot::{helper_binary, AskError, Request, Runner, Server, Stdio, SHIM, SOCKET_NAME};
 
-use crate::util::{die, gid, uid};
+use crate::util::{gid, uid};
+
+/// How `-p root` fails: setting it up, which ends the run, or running an
+/// approved command, which the server reports to the shim.
+#[derive(Debug, thiserror::Error)]
+pub enum RootError {
+    #[error("-p root")]
+    Setup(#[from] AskError),
+    #[error("fork")]
+    Fork { source: io::Error },
+    #[error("waitpid")]
+    Wait { source: io::Error },
+}
+
+/// The status of a runner child that could not get to the command.
+const CANNOT_ENTER: i32 = 125;
+
+/// The status of a command that could not be started, as a shell has it.
+const CANNOT_RUN: i32 = 127;
 
 /// What sudo would put in PATH: its `secure_path`.
 const SECURE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -58,16 +76,8 @@ pub fn socket_path(runtime: &Path) -> PathBuf {
 /// /usr/bin/sudo may be an alternatives symlink and bwrap can't mount over
 /// a symlink; the chain inside then ends at the shim, and argv[0] still
 /// names it sudo. /bin is usr/bin inside, so /bin/su is covered too.
-pub fn bwrap_args(socket: &Path, runtime_inside: &Path) -> Vec<OsString> {
-    let shim = helper_binary(SHIM).unwrap_or_else(|| {
-        die(
-            1,
-            format!(
-                "-p root: {SHIM} not found next to sandpad, in {} or on PATH",
-                sandpad_askroot::LIBEXEC
-            ),
-        )
-    });
+pub fn bwrap_args(socket: &Path, runtime_inside: &Path) -> Result<Vec<OsString>, RootError> {
+    let shim = helper_binary(SHIM).ok_or(AskError::NoHelper { name: SHIM })?;
     let mut args: Vec<OsString> = vec![
         "--bind".into(),
         socket.into(),
@@ -81,7 +91,7 @@ pub fn bwrap_args(socket: &Path, runtime_inside: &Path) -> Vec<OsString> {
             dest.into_os_string(),
         ]);
     }
-    args
+    Ok(args)
 }
 
 /// The server, bound before bwrap starts (the socket must exist to be
@@ -95,27 +105,27 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn bind(socket: &Path, box_name: String, app: String, preload: PathBuf) -> Host {
-        let server = Server::bind(socket).unwrap_or_else(|e| {
-            die(
-                1,
-                format!("-p root: cannot listen on {}: {e}", socket.display()),
-            )
-        });
-        Host {
-            server,
+    pub fn bind(
+        socket: &Path,
+        box_name: String,
+        app: String,
+        preload: PathBuf,
+    ) -> Result<Host, RootError> {
+        Ok(Host {
+            server: Server::bind(socket)?,
             box_name,
             app,
             preload,
-        }
+        })
     }
 
     /// Serve, running approved commands in the sandbox whose init is
     /// `sandbox_pid` (bwrap's child, in the first user namespace).
     pub fn start(self, sandbox_pid: i32) {
         let preload = self.preload;
-        let run: Box<Runner> =
-            Box::new(move |req, stdio| run_as_root(sandbox_pid, &preload, req, stdio));
+        let run: Box<Runner> = Box::new(move |req, stdio| {
+            run_as_root(sandbox_pid, &preload, req, stdio).map_err(Into::into)
+        });
         self.server.serve(self.box_name, self.app, run);
     }
 }
@@ -126,26 +136,41 @@ fn run_as_root(
     preload: &Path,
     req: &Request,
     stdio: Stdio,
-) -> Result<i32, String> {
+) -> Result<i32, RootError> {
     // SAFETY: the child only sets up its own process state, forks and execs
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        return Err(format!("fork: {}", io::Error::last_os_error()));
+        return Err(RootError::Fork {
+            source: io::Error::last_os_error(),
+        });
     }
     if pid == 0 {
-        // SAFETY: plain syscalls on our own process
-        unsafe {
-            // what goes wrong from here is the shim's business to show
-            libc::dup2(stdio.stderr.as_raw_fd(), 2);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        // what goes wrong from here is the shim's business to show
+        // SAFETY: plain syscall on our own process
+        if unsafe { libc::dup2(stdio.stderr.as_raw_fd(), 2) } < 0 {
+            eprintln!(
+                "sandpad: cannot hand the command the shim's stderr: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: ending the forked child without the parent's exit code
+            unsafe { libc::_exit(CANNOT_ENTER) }
+        }
+        // SAFETY: plain syscall on our own process
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } < 0 {
+            eprintln!(
+                "sandpad: cannot tie the command to the sandbox's owner: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: as above
+            unsafe { libc::_exit(CANNOT_ENTER) }
         }
         if let Err(error) = crate::join::enter(sandbox_pid) {
             eprintln!(
                 "sandpad: cannot enter the sandbox: {}: {}",
                 error.call, error.source
             );
-            // SAFETY: ending the forked child without the parent's exit code
-            unsafe { libc::_exit(125) }
+            // SAFETY: as above
+            unsafe { libc::_exit(CANNOT_ENTER) }
         }
         // Save the requesting terminal's foreground group before the command
         // takes it. The command child is in the sandbox's PID namespace;
@@ -156,10 +181,10 @@ fn run_as_root(
             .stdout(stdio.stdout)
             .stderr(stdio.stderr);
         let status = match cmd.status() {
-            Ok(s) => crate::net::exit_code(s),
-            Err(e) => {
-                eprintln!("sandpad: {}: {e}", req.argv[0]);
-                127
+            Ok(status) => crate::net::exit_code(status),
+            Err(error) => {
+                eprintln!("sandpad: {}: {error}", req.argv[0]);
+                CANNOT_RUN
             }
         };
         drop(terminal);
@@ -170,9 +195,9 @@ fn run_as_root(
     let mut status = 0;
     // SAFETY: waiting for our own child
     while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("waitpid: {e}"));
+        let source = io::Error::last_os_error();
+        if source.kind() != io::ErrorKind::Interrupted {
+            return Err(RootError::Wait { source });
         }
     }
     Ok(if libc::WIFEXITED(status) {

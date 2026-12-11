@@ -36,6 +36,8 @@ pub enum RunError {
     Join(#[from] join::JoinError),
     #[error(transparent)]
     Net(#[from] net::NetError),
+    #[error(transparent)]
+    AskRoot(#[from] askroot::RootError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
     #[error("app not found: {name}")]
@@ -574,7 +576,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // join another sandbox (askroot_host below)
     let askroot_socket = opts.askroot().then(|| askroot::socket_path(&runtime));
     if let Some(sock) = &askroot_socket {
-        args.extend(askroot::bwrap_args(sock, &runtime));
+        args.extend(askroot::bwrap_args(sock, &runtime)?);
     }
     // the host's session bus and session manager are out of reach: point
     // at the sandbox's own bus, drop the manager (its socket is in the host's
@@ -839,20 +841,22 @@ pub fn run() -> Result<ExitCode, RunError> {
         .chain(&last_wrap)
         .cloned()
         .collect();
-    let askroot_host = askroot_socket.map(|sock| {
-        cleanup.files.push(sock.clone());
-        let box_name = bx
-            .path()
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        askroot::Host::bind(
-            &sock,
-            box_name,
-            app.to_string_lossy().into_owned(),
-            boxdir::rootshim_inside(&runtime),
-        )
-    });
+    let askroot_host = askroot_socket
+        .map(|sock| {
+            cleanup.files.push(sock.clone());
+            let box_name = bx
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            askroot::Host::bind(
+                &sock,
+                box_name,
+                app.to_string_lossy().into_owned(),
+                boxdir::rootshim_inside(&runtime),
+            )
+        })
+        .transpose()?;
 
     let code = match pipes {
         None => {
