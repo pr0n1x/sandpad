@@ -7,14 +7,6 @@ one wave run in parallel. A phase that is finished is cut from this file.
 
 ## Phases
 
-Failures returned as typed errors, with `main` the only place that ends a
-run (ARCHITECTURE.md, "How a run fails"). `run()`, `main`, `boxdir`, `owned` and `join` have
-that shape; until its phase is done a module below them ends the process
-itself, through `util::die`.
-
 | wave | change | builds | needs |
 |---|---|---|---|
-| 2 | `type-askroot-errors` | `AskError`; the askroot library, its binaries, the launcher's `askroot` module | — |
-| 2 | `type-ui-errors` | the editor's error enums in place of `String` | — |
-| 2 | `type-net-errors` | `NetError`; `net`, `unroot`, `uevent`, `tty` return it; the guard over the processes it started | — |
-| 3 | `retire-die` | `util::die` and `util::or_warn` removed; `process::exit` forbidden outside `main` | all of the above |
+| — | — | — | — |
