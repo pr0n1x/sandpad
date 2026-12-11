@@ -65,6 +65,8 @@ operations:
       - README.md and ARCHITECTURE.md are source code. A task that changes an option, its behaviour or its output updates README.md in the same commit, and ARCHITECTURE.md when what happens inside changes; a subtask is not finished while a doc describes the old code.
       - A decision made while implementing is appended to decision-log.md before the task it affects is ticked; an assumption the user overturns becomes a superseding entry.
       - Work from design.md, the interface definitions and tasks.md; never read a decision-log.md whole. Open an entry by the id the design cites with `just decision <change> <id>...`, together with the later entries its Status names; `just decisions <change>` lists a log's entries.
+      - A task worktree is never left to agent isolation, which names it agent-<hash>: the orchestrator creates it with the recipe above, on task/<change>/<subtask> or, for a change done by one agent, task/<change>/main, and hands the agent its path.
+      - Load the Rust skill that matches the code being written (AGENTS.md, "Rust skills").
   archive:
     guidance:
       - Archive only on a base branch, as part of the task's final commit after the user's review.

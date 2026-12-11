@@ -13,6 +13,16 @@ fi
 branch="$1"
 [ -z "${2:-}" ] || cd "$2"
 git check-ref-format --branch "$branch" >&2
+
+# A task worktree is named after its change (agents/task-workflow.md,
+# "Branches"). A name an agent harness made up — Claude Code's agent
+# isolation asks for agent-<hash> — is refused here, so the orchestrator
+# creates the worktree itself and hands the agent its path.
+if ! [[ "$branch" =~ ^task/[^/]+/[^/]+$ ]]; then
+    echo "worktree-sibling-create: '$branch' is not task/<change>/<subtask>." >&2
+    echo "Create the worktree with: just task-worktree <change> <subtask> (task/<change>/main for a change done by one agent), then work in the path it prints; do not use agent worktree isolation." >&2
+    exit 1
+fi
 worktree_name="${branch//\//-}"
 
 # The main checkout's root, also when the hook runs inside a worktree: the

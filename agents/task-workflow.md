@@ -284,7 +284,9 @@ worktree, integrated by an orchestrator:
   slashes flattened (`task-<change>-<subtask>`) — the orchestrator creates
   them explicitly with `just task-worktree <change> <subtask>` and hands
   the path to the agent, rather than leaving agent isolation to auto-name
-  them `agent-<hash>`; a subagent cannot create a named worktree itself.
+  them `agent-<hash>`; a subagent cannot create a named worktree itself,
+  and the script refuses any name that is not `task/<change>/<subtask>`,
+  so an agent launched with worktree isolation fails at once.
   The recipe runs `scripts/worktree-sibling-create.sh`, the one definition
   of a task worktree; Claude Code's WorktreeCreate hook is a wrapper around
   it, and opencode and Codex call
