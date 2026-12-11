@@ -118,7 +118,7 @@ pub fn args(
             return Err(BoxError::OwnTooMany { max: MAX });
         }
         let perms = format!("{:04o}", meta.mode() & 0o777);
-        let (fd, a) = memfd_bind_args("sandpad-owned", &bytes, &perms, &inside);
+        let (fd, a) = memfd_bind_args("sandpad-owned", &bytes, &perms, &inside)?;
         fds.push(fd);
         args.extend(a);
     }

@@ -138,7 +138,8 @@ process's exit ([How a run fails](#how-a-run-fails)).
 A failure travels up as a value. Each module boundary has one error enum
 — `CliError`, `BoxError` (`boxdir`, `owned`), `JoinError`,
 `NetError` (`net`, `unroot`), `RootError` (`askroot`, around
-`sandpad-askroot`'s `AskError`) — and
+`sandpad-askroot`'s `AskError`), `UtilError` (`util`, and `tty`, which
+has no failure of its own) — and
 a function that can fail returns its module's. `owned` returns `BoxError`
 too: what `--own` names is part of preparing the box. `run()` returns
 `Result<ExitCode, RunError>`, where `RunError` holds the failures of
@@ -148,7 +149,10 @@ too: what `--own` names is part of preparing the box. `run()` returns
 chain on one line, `sandpad: <what was being done>: <cause>`, then the
 exit status — clap's for a usage error, 1 for any other failure. The
 app's own status, and 127 for a detached run that did not start, are
-values `run()` returns, not errors.
+values `run()` returns, not errors. No other function ends the process:
+`std::process::exit` is refused by clippy across the workspace, and a
+forked child that cannot go on ends itself with `libc::_exit` after
+saying why.
 
 Because nothing below `main` exits, the guards of a run — `Cleanup`, the
 `LayerLock` inside it, `tty::Terminal`, the processes `net::run` started

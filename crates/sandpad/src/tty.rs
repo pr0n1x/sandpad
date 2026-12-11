@@ -26,10 +26,12 @@ pub const TTYEXEC_NAME: &str = "sandpad-tty-exec";
 
 /// The launcher, handed to bwrap from memory and bound inside under the
 /// runtime dir; its path inside, to go in front of the app.
-pub fn ttyexec_args(runtime: &Path) -> (OwnedFd, Vec<OsString>, PathBuf) {
+pub fn ttyexec_args(
+    runtime: &Path,
+) -> Result<(OwnedFd, Vec<OsString>, PathBuf), crate::util::UtilError> {
     let inside = runtime.join(TTYEXEC_NAME);
-    let (fd, args) = crate::util::memfd_bind_args(TTYEXEC_NAME, TTYEXEC, "0755", &inside);
-    (fd, args, inside)
+    let (fd, args) = crate::util::memfd_bind_args(TTYEXEC_NAME, TTYEXEC, "0755", &inside)?;
+    Ok((fd, args, inside))
 }
 
 /// Make this process a process group of its own and the foreground group
@@ -127,7 +129,7 @@ mod tests {
 
     #[test]
     fn ttyexec_is_an_executable_from_memory_under_the_runtime_dir() {
-        let (fd, args, inside) = ttyexec_args(Path::new("/run/user/1000"));
+        let (fd, args, inside) = ttyexec_args(Path::new("/run/user/1000")).unwrap();
         assert_eq!(inside, PathBuf::from("/run/user/1000/sandpad-tty-exec"));
         assert_eq!(args[0], "--perms");
         assert_eq!(args[1], "0755");

@@ -1,6 +1,8 @@
 # Errors are built in the open (.agents/skills/rust-errors): eyre adds text
-# with wrap_err.
+# with wrap_err. Nothing ends the process but main returning; a forked
+# child's libc::_exit is not this.
 disallowed-methods = [
     { path = "eyre::WrapErr::context", reason = "use wrap_err" },
     { path = "eyre::WrapErr::with_context", reason = "use wrap_err_with" },
+    { path = "std::process::exit", reason = "main returns an ExitCode; a failure is returned to it (ARCHITECTURE.md, How a run fails)" },
 ]

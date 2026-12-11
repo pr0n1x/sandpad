@@ -11,27 +11,28 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Exit with a message on stderr, like the script's `echo ... >&2; exit N`.
-pub fn die(code: i32, msg: impl AsRef<str>) -> ! {
-    eprintln!("sandpad: {}", msg.as_ref());
-    std::process::exit(code)
+/// What the helpers here cannot go on without.
+#[derive(Debug, thiserror::Error)]
+pub enum UtilError {
+    #[error("HOME is not set")]
+    NoHome,
+    #[error("memfd_create")]
+    Memfd { source: io::Error },
+    #[error("dup")]
+    Dup { source: io::Error },
+    #[error("writing {label} to memory")]
+    WriteMemory { label: String, source: io::Error },
 }
 
+/// Say what the run goes on without, on stderr.
 pub fn warn(msg: impl AsRef<str>) {
     eprintln!("sandpad: {}", msg.as_ref());
-}
-
-/// A step the run goes on without: its failure is said, as `what: error`.
-pub fn or_warn(what: impl AsRef<str>, done: io::Result<()>) {
-    if let Err(e) = done {
-        warn(format!("{}: {e}", what.as_ref()));
-    }
 }
 
 /// A removal that found nothing to remove has done its job.
 pub fn absent_ok(removed: io::Result<()>) -> io::Result<()> {
     match removed {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
@@ -40,6 +41,7 @@ pub fn absent_ok(removed: io::Result<()>) -> io::Result<()> {
 #[cfg(test)]
 pub fn scratch(name: &str) -> PathBuf {
     let d = home()
+        .unwrap()
         .join("tmp/sandpad-tests")
         .join(format!("{name}-{}", std::process::id()));
     absent_ok(fs::remove_dir_all(&d)).unwrap();
@@ -233,8 +235,10 @@ pub fn gid() -> u32 {
     unsafe { libc::getgid() }
 }
 
-pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| die(1, "HOME is not set")))
+pub fn home() -> Result<PathBuf, UtilError> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(UtilError::NoHome)
 }
 
 /// Name this process, a forked helper, for what it does: a fork is listed
@@ -279,25 +283,24 @@ pub fn memfd_bind_args(
     bytes: &[u8],
     perms: &str,
     dest: &Path,
-) -> (OwnedFd, Vec<OsString>) {
+) -> Result<(OwnedFd, Vec<OsString>), UtilError> {
     let name = std::ffi::CString::new(label).unwrap_or_else(|_| c"sandpad".to_owned());
     // SAFETY: a fresh memfd, inheritable on purpose (no MFD_CLOEXEC)
     let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
     if fd < 0 {
-        die(
-            1,
-            format!("memfd_create: {}", std::io::Error::last_os_error()),
-        );
+        return Err(UtilError::Memfd {
+            source: io::Error::last_os_error(),
+        });
     }
     // SAFETY: the descriptor is ours and nobody else's
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut f = fs::File::from(
-        fd.try_clone()
-            .unwrap_or_else(|e| die(1, format!("dup: {e}"))),
-    );
-    f.write_all(bytes)
-        .and_then(|_| f.seek(SeekFrom::Start(0)).map(|_| ()))
-        .unwrap_or_else(|e| die(1, format!("writing {label} to memory: {e}")));
+    let mut file = fs::File::from(fd.try_clone().map_err(|source| UtilError::Dup { source })?);
+    file.write_all(bytes)
+        .and_then(|_| file.seek(SeekFrom::Start(0)).map(|_| ()))
+        .map_err(|source| UtilError::WriteMemory {
+            label: label.into(),
+            source,
+        })?;
     let args = vec![
         "--perms".into(),
         perms.into(),
@@ -305,7 +308,7 @@ pub fn memfd_bind_args(
         fd.as_raw_fd().to_string().into(),
         dest.as_os_str().to_owned(),
     ];
-    (fd, args)
+    Ok((fd, args))
 }
 
 #[cfg(test)]

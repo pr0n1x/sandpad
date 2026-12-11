@@ -58,6 +58,8 @@ pub enum BoxError {
     OwnOutside { path: PathBuf },
     #[error("--own: more than {max} files")]
     OwnTooMany { max: usize },
+    #[error(transparent)]
+    Memory(#[from] crate::util::UtilError),
 }
 
 pub struct BoxDir {
@@ -428,8 +430,10 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
 /// the runtime dir, so the box holds no copy of it. The descriptor is
 /// bwrap's to read (`--ro-bind-data` takes it to EOF); it must stay open,
 /// and inheritable, until bwrap has started.
-pub fn rootshim_args(runtime: &Path) -> (OwnedFd, Vec<OsString>) {
-    crate::util::memfd_bind_args(ROOTSHIM_NAME, ROOTSHIM, "0755", &rootshim_inside(runtime))
+pub fn rootshim_args(runtime: &Path) -> Result<(OwnedFd, Vec<OsString>), BoxError> {
+    let bound =
+        crate::util::memfd_bind_args(ROOTSHIM_NAME, ROOTSHIM, "0755", &rootshim_inside(runtime))?;
+    Ok(bound)
 }
 
 /// Earlier versions kept the shim in the box: a copy in `.work/` and an
@@ -705,7 +709,7 @@ mod tests {
     #[test]
     fn rootshim_comes_from_memory_and_lands_under_the_runtime_dir() {
         let runtime = Path::new("/run/user/1000");
-        let (fd, args) = rootshim_args(runtime);
+        let (fd, args) = rootshim_args(runtime).unwrap();
         assert_eq!(args[0], "--perms");
         assert_eq!(args[1], "0755");
         assert_eq!(args[2], "--ro-bind-data");

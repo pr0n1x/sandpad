@@ -37,6 +37,8 @@ pub enum RunError {
     #[error(transparent)]
     Net(#[from] net::NetError),
     #[error(transparent)]
+    Util(#[from] util::UtilError),
+    #[error(transparent)]
     AskRoot(#[from] askroot::RootError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
@@ -85,7 +87,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     let opts = cli::parse(argv.into_iter().skip(1).collect())?;
     let bound = opts.binds()?;
     let own = opts.own();
-    let home = home();
+    let home = home()?;
     let mut args: Vec<OsString> = Vec::new();
     let push =
         |args: &mut Vec<OsString>, items: &[&str]| args.extend(items.iter().map(OsString::from));
@@ -543,7 +545,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     }
     // --root / -p root: the rootshim, into the runtime dir
     if root_view {
-        let (fd, a) = boxdir::rootshim_args(&runtime);
+        let (fd, a) = boxdir::rootshim_args(&runtime)?;
         args.extend(a);
         data_fds.push(fd);
     }
@@ -554,7 +556,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         .then(|| tty::Terminal::capture(0))
         .flatten();
     let tty_wrap: Vec<String> = if terminal.is_some() {
-        let (fd, a, inside) = tty::ttyexec_args(&runtime);
+        let (fd, a, inside) = tty::ttyexec_args(&runtime)?;
         args.extend(a);
         data_fds.push(fd);
         vec![inside.to_string_lossy().into_owned()]
@@ -565,12 +567,14 @@ pub fn run() -> Result<ExitCode, RunError> {
     // Not with -s: nobody joins that sandbox, it ends with its app anyway
     let daemon = opts.daemon && (!opts.separate || opts.zygote.is_some());
     let last_wrap = bus_wrap.clone();
-    let keeper = daemon.then(|| {
-        let (fd, a, inside) = join::keeper_args(&runtime);
+    let keeper = if daemon {
+        let (fd, a, inside) = join::keeper_args(&runtime)?;
         args.extend(a);
         data_fds.push(fd);
-        inside
-    });
+        Some(inside)
+    } else {
+        None
+    };
     // -p root: the shim over sudo and pkexec, and the socket it reaches the
     // host by; the server behind it is bound once this run is known not to
     // join another sandbox (askroot_host below)
@@ -939,11 +943,10 @@ impl Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.layer.take();
-        let removed = |p: &Path, done: std::io::Result<()>| {
-            util::or_warn(
-                format!("cannot remove {}", p.display()),
-                util::absent_ok(done),
-            );
+        let removed = |path: &Path, done: std::io::Result<()>| {
+            if let Err(error) = util::absent_ok(done) {
+                util::warn(format!("cannot remove {}: {error}", path.display()));
+            }
         };
         for f in &self.files {
             removed(f, fs::remove_file(f));

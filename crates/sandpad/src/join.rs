@@ -78,10 +78,12 @@ const DETACH_NOT_STARTED: i32 = 127;
 
 /// The keeper, handed to bwrap from memory and bound inside under the
 /// runtime dir; its path inside, to run there as the app.
-pub fn keeper_args(runtime: &Path) -> (std::os::fd::OwnedFd, Vec<OsString>, PathBuf) {
+pub fn keeper_args(
+    runtime: &Path,
+) -> Result<(std::os::fd::OwnedFd, Vec<OsString>, PathBuf), JoinError> {
     let inside = runtime.join(KEEPER_NAME);
-    let (fd, args) = crate::util::memfd_bind_args(KEEPER_NAME, KEEPER, "0755", &inside);
-    (fd, args, inside)
+    let (fd, args) = crate::util::memfd_bind_args(KEEPER_NAME, KEEPER, "0755", &inside)?;
+    Ok((fd, args, inside))
 }
 
 /// How finding a running sandbox, or running a command in one, fails.
@@ -104,6 +106,8 @@ pub enum JoinError {
     Pipe { source: io::Error },
     #[error("cannot join the running sandbox")]
     Enter(#[from] EnterError),
+    #[error(transparent)]
+    Memory(#[from] crate::util::UtilError),
     #[error("fork")]
     Fork { source: io::Error },
     #[error("waiting for the command")]

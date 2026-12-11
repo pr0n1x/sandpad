@@ -657,6 +657,19 @@ fn a_run_that_fails_after_mounting_the_layers_unmounts_them() {
 }
 
 #[test]
+fn a_run_without_a_home_is_one_line() {
+    let s = Scratch::new("no-home");
+    let o = s
+        .sandpad()
+        .env_remove("HOME")
+        .arg("true")
+        .output()
+        .expect("runs sandpad");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stderr(&o), "sandpad: HOME is not set\n");
+}
+
+#[test]
 fn a_box_that_cannot_be_made_is_one_line_with_its_cause() {
     let s = Scratch::new("box-fails");
     let in_the_way = s.dir.join("file");

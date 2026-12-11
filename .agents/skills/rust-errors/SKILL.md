@@ -56,8 +56,9 @@ pub enum BoxError {
   `std::result::Result`; an eyre result is spelled `eyre::Result<T>`.
 - Where `main` adds text of its own it uses `wrap_err` or
   `wrap_err_with`.
-- **Nothing outside `main` ends the process.** No `std::process::exit`, no
-  `util::die`, in a function a caller could have received an error from.
+- **Nothing outside `main` ends the process**, and `main` does it by
+  returning an `ExitCode`. `std::process::exit` is refused by clippy
+  (`clippy.toml`) everywhere.
   The exit statuses are part of what a user sees: 1 for a failed run,
   clap's status for a usage error, 127 for a detached run that did not
   start, the app's own status otherwise.

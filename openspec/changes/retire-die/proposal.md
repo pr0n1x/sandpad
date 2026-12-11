@@ -9,11 +9,11 @@ have landed, `util::die` has callers only in `util.rs` itself, and
 ## What Changes
 
 - `util::die` and `util::or_warn` are removed.
-- The five `die` calls inside `util.rs` become returned errors:
-  `home()`, the memory-file helpers.
-- `clippy::disallowed_methods` forbids `std::process::exit` outside the
-  binaries' `main.rs`.
-- PLAN.md: the phase table is empty again.
+- The four `die` calls inside `util.rs` become returned errors:
+  `home()` and the memory-file helper.
+- `clippy::disallowed_methods` forbids `std::process::exit` in the whole
+  workspace: every `main` returns an `ExitCode`.
+- The last `or_warn` call, in `Cleanup::drop`, is written out.
 
 ## Capabilities
 
@@ -24,4 +24,4 @@ have landed, `util::die` has callers only in `util.rs` itself, and
 
 ## Impact
 
-`crates/sandpad/src/util.rs` and the callers of `home()` and the memory-file helpers across the launcher; `clippy.toml`.
+`crates/sandpad/src/util.rs`; the callers of the memory-file helper in `boxdir.rs`, `owned.rs`, `tty.rs`, `join.rs`; `lib.rs`; `clippy.toml`; the `rust-errors` skill.
