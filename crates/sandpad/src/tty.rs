@@ -114,8 +114,8 @@ impl Drop for Terminal {
                 Ok(())
             }
         });
-        if let Err(e) = result {
-            crate::util::warn(format!("restoring the terminal foreground group: {e}"));
+        if let Err(error) = result {
+            crate::util::warn(format!("restoring the terminal foreground group: {error}"));
         }
     }
 }

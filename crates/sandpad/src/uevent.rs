@@ -28,8 +28,8 @@ pub fn forward(child_pid: i32) -> Option<i32> {
     // to exist before we leave the host netns
     let host = match uevent_socket(UDEV_GROUP) {
         Ok(s) => s,
-        Err(e) => {
-            warn(format!("-p usb: no udev event forwarding: {e}"));
+        Err(error) => {
+            warn(format!("-p usb: no udev event forwarding: {error}"));
             return None;
         }
     };
@@ -37,8 +37,8 @@ pub fn forward(child_pid: i32) -> Option<i32> {
     let net = fs::File::open(format!("/proc/{child_pid}/ns/net"));
     let (user, net) = match (user, net) {
         (Ok(u), Ok(n)) => (u, n),
-        (Err(e), _) | (_, Err(e)) => {
-            warn(format!("-p usb: no udev event forwarding: {e}"));
+        (Err(error), _) | (_, Err(error)) => {
+            warn(format!("-p usb: no udev event forwarding: {error}"));
             return None;
         }
     };
@@ -82,8 +82,8 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
     }
     let inner = match uevent_socket(0) {
         Ok(s) => s,
-        Err(e) => {
-            warn(format!("-p usb: udev event forwarding stopped: {e}"));
+        Err(error) => {
+            warn(format!("-p usb: udev event forwarding stopped: {error}"));
             return 1;
         }
     };
@@ -93,8 +93,8 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
         // SAFETY: a valid socket and buffer
         let n = unsafe { libc::recv(host.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return 0;
@@ -103,9 +103,11 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
             return 0;
         }
         // nobody listening inside is not an error
-        if let Err(e) = send_group(&inner, &buf[..n as usize], UDEV_GROUP) {
-            if e.kind() != io::ErrorKind::ConnectionRefused && !said {
-                warn(format!("cannot relay a device event into the sandbox: {e}"));
+        if let Err(error) = send_group(&inner, &buf[..n as usize], UDEV_GROUP) {
+            if error.kind() != io::ErrorKind::ConnectionRefused && !said {
+                warn(format!(
+                    "cannot relay a device event into the sandbox: {error}"
+                ));
                 said = true;
             }
         }
@@ -187,7 +189,7 @@ mod tests {
         // ...while sending to a group is root's: the relay only works after
         // joining a userns the user owns
         let s = uevent_socket(0).unwrap();
-        let e = send_group(&s, b"libudev\0", UDEV_GROUP).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EPERM));
+        let error = send_group(&s, b"libudev\0", UDEV_GROUP).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
     }
 }

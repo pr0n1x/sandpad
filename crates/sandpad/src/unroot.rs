@@ -31,7 +31,8 @@
 //! --root keeps the fake root on purpose. A --snap sandbox, where apps must
 //! not be able to create user namespaces, allows exactly this one (net.rs).
 
-use crate::util::{die, gid, uid, warn};
+use crate::net::NetError;
+use crate::util::{gid, uid, warn};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -77,12 +78,13 @@ pub fn wrapper() -> Vec<String> {
 /// up; joining a namespace we own grants the capabilities needed there.
 /// `--preserve-credentials` keeps our uid, which the line maps.
 ///
-/// Returns whether the map was written. If not, the app runs as nobody.
-fn map(init_pid: i32, sandbox_ns: Option<&Path>) -> bool {
+/// Returns whether the map was written. If not, the app runs as nobody;
+/// an `nsenter` that cannot be run at all is an error.
+fn map(init_pid: i32, sandbox_ns: Option<&Path>) -> Result<bool, NetError> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
         if !Path::new(&format!("/proc/{init_pid}")).exists() {
-            return false; // app already gone
+            return Ok(false); // app already gone
         }
         // the wrapper is init's (only) child; its ns/user link changes once
         // it has unshared
@@ -111,17 +113,18 @@ fn map(init_pid: i32, sandbox_ns: Option<&Path>) -> bool {
                     ])
                     .status()
                     .map(|s| s.success())
-                    .unwrap_or_else(|e| die(1, format!("cannot run nsenter: {e}")));
+                    .map_err(|source| NetError::Nsenter { source });
             }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    false
+    Ok(false)
 }
 
-/// `map()`, with the warning on failure.
-pub fn map_or_warn(init_pid: i32, sandbox_ns: Option<&Path>) {
-    if !map(init_pid, sandbox_ns) {
+/// `map()`, with the warning when the map was not written.
+pub fn map_or_warn(init_pid: i32, sandbox_ns: Option<&Path>) -> Result<(), NetError> {
+    if !map(init_pid, sandbox_ns)? {
         warn("setting the app's uid map failed; it runs as nobody");
     }
+    Ok(())
 }

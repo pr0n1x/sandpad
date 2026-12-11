@@ -34,6 +34,8 @@ pub enum RunError {
     BoxDir(#[from] boxdir::BoxError),
     #[error(transparent)]
     Join(#[from] join::JoinError),
+    #[error(transparent)]
+    Net(#[from] net::NetError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
     #[error("app not found: {name}")]
@@ -120,7 +122,9 @@ pub fn run() -> Result<ExitCode, RunError> {
     // come through one of them — bound at the symlink target (e.g.
     // systemd-resolved's stub under /run), creating its directory; must
     // come after the /etc bind or it gets buried
-    let pipes = (opts.net() || opts.usb() || opts.askroot()).then(net::Pipes::new);
+    let pipes = (opts.net() || opts.usb() || opts.askroot())
+        .then(net::Pipes::new)
+        .transpose()?;
     let mut resolv_args: Vec<OsString> = Vec::new();
     if let (Some(p), true) = (&pipes, opts.net()) {
         let resolv = realpath_m(Path::new("/etc/resolv.conf"));
@@ -226,7 +230,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             &opts.via_ifs(),
             opts.ipv6,
             &opts.listen(),
-        ))
+        )?)
     } else {
         None
     };
@@ -896,7 +900,7 @@ pub fn run() -> Result<ExitCode, RunError> {
                 keep,
             },
             pipes,
-        ),
+        )?,
     };
     drop(terminal);
     drop(cleanup);

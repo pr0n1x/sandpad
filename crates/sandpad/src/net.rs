@@ -5,15 +5,43 @@
 //! network.
 
 use crate::cli::Listen;
-use crate::util::{die, or_warn, output, run as run_tool, warn};
+use crate::util::{output, run as run_tool, warn};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+/// How starting a sandbox with its helpers fails, before the app has a
+/// status of its own.
+#[derive(Debug, thiserror::Error)]
+pub enum NetError {
+    #[error("pipe")]
+    Pipe { source: io::Error },
+    #[error("fcntl")]
+    Fcntl { source: io::Error },
+    #[error("no such interface: {iface}")]
+    NoInterface { iface: String },
+    #[error("cannot run bwrap")]
+    Bwrap { source: io::Error },
+    #[error("bwrap did not report a child pid")]
+    NoChildPid,
+    /// The first interface's pasta, the one every -n runs.
+    #[error("pasta failed (is the passt package installed?)")]
+    Pasta,
+    /// The pasta of a further -n=IFACE.
+    #[error("pasta failed for {iface}")]
+    PastaVia { iface: String },
+    #[error("--snap: cannot limit user namespaces in the sandbox")]
+    SnapLimit,
+    #[error("cannot run nsenter")]
+    Nsenter { source: io::Error },
+    #[error("waiting for bwrap")]
+    WaitBwrap { source: io::Error },
+}
 
 /// A pipe, both ends close-on-exec as Rust makes everything it opens.
 pub struct Pipe {
@@ -22,41 +50,46 @@ pub struct Pipe {
 }
 
 impl Pipe {
-    fn new() -> Pipe {
+    fn new() -> Result<Pipe, NetError> {
         let mut fds = [0; 2];
         // SAFETY: valid array
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-            die(1, format!("pipe: {}", std::io::Error::last_os_error()));
+            return Err(NetError::Pipe {
+                source: io::Error::last_os_error(),
+            });
         }
         // SAFETY: fresh fds we own
         unsafe {
-            Pipe {
+            Ok(Pipe {
                 read: OwnedFd::from_raw_fd(fds[0]),
                 write: OwnedFd::from_raw_fd(fds[1]),
-            }
+            })
         }
     }
 
     /// Let a child inherit `end` across exec (clears close-on-exec on it).
-    fn inherit(end: &OwnedFd) {
+    fn inherit(end: &OwnedFd) -> Result<(), NetError> {
         // SAFETY: a valid fd we own
         if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
-            die(1, format!("fcntl: {}", std::io::Error::last_os_error()));
+            return Err(NetError::Fcntl {
+                source: io::Error::last_os_error(),
+            });
         }
+        Ok(())
     }
 
     /// A pipe the child reads from.
-    fn to_child() -> Pipe {
-        let p = Pipe::new();
-        Pipe::inherit(&p.read);
-        p
+    fn to_child() -> Result<Pipe, NetError> {
+        let p = Pipe::new()?;
+        Pipe::inherit(&p.read)?;
+        Ok(p)
     }
 
     /// A pipe the child writes to.
-    fn from_child() -> Pipe {
-        let p = Pipe::new();
-        Pipe::inherit(&p.write);
-        p
+    fn from_child() -> Result<Pipe, NetError> {
+        let p = Pipe::new()?;
+        Pipe::inherit(&p.write)?;
+        Ok(p)
     }
 }
 
@@ -76,12 +109,12 @@ pub struct Pipes {
 }
 
 impl Pipes {
-    pub fn new() -> Pipes {
-        Pipes {
-            status: Pipe::from_child(),
-            block: Pipe::to_child(),
-            resolv: Pipe::to_child(),
-        }
+    pub fn new() -> Result<Pipes, NetError> {
+        Ok(Pipes {
+            status: Pipe::from_child()?,
+            block: Pipe::to_child()?,
+            resolv: Pipe::to_child()?,
+        })
     }
 }
 
@@ -175,7 +208,12 @@ fn iface_dns(iface: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &Listen) -> Net {
+pub fn configure(
+    out_if: Option<&str>,
+    via_ifs: &[String],
+    ipv6: bool,
+    listen: &Listen,
+) -> Result<Net, NetError> {
     let mut net = Net {
         listen_args: listen_args(listen),
         pasta_ip: if ipv6 { vec![] } else { vec!["-4".into()] },
@@ -184,10 +222,12 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
         dns_fwd: "169.254.1.1".into(),
         via_ifs: via_ifs.to_vec(),
     };
-    let Some(iface) = out_if else { return net };
+    let Some(iface) = out_if else { return Ok(net) };
     for iface in std::iter::once(iface).chain(via_ifs.iter().map(String::as_str)) {
         if !Path::new("/sys/class/net").join(iface).exists() {
-            die(1, format!("no such interface: {iface}"));
+            return Err(NetError::NoInterface {
+                iface: iface.to_string(),
+            });
         }
     }
     // SO_BINDTODEVICE pins pasta's host sockets to IFACE, so its traffic
@@ -204,7 +244,7 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
     if !via_ifs.is_empty() {
         // DNS is the first further interface's pasta's, see via_args
         net.fwd_args.clear();
-        return net;
+        return Ok(net);
     }
     // pinned sockets can't reach a loopback resolver (systemd-resolved's
     // 127.0.0.53 stub, pasta's default --dns-host from /etc/resolv.conf), so
@@ -246,13 +286,18 @@ pub fn configure(out_if: Option<&str>, via_ifs: &[String], ipv6: bool, listen: &
             net.fwd_args = vec!["--no-map-gw".into(), "--dns".into(), "none".into()];
         }
     }
-    net
+    Ok(net)
 }
 
 /// The pid of the running bwrap, or of a joined command, for the signal
 /// handler; and whether the signal is for that process's whole group.
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static GROUP: AtomicBool = AtomicBool::new(false);
+
+/// How long bwrap may take to create the namespaces and report its child:
+/// far beyond what it needs on a loaded machine, short enough that a bwrap
+/// stuck before that point does not hold the run.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 extern "C" fn forward_signal(sig: libc::c_int) {
     let pid = CHILD.load(Ordering::SeqCst);
@@ -307,10 +352,64 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// The processes `run` started, stopped when it returns before the
+/// sandbox has ended: bwrap and the sandbox's init until bwrap has been
+/// waited for, and the udev relay, which outlives neither. Our own
+/// children among them are reaped.
+#[derive(Default)]
+struct Started {
+    bwrap: Option<i32>,
+    /// bwrap's child, the sandbox's init: not ours to reap
+    init: Option<i32>,
+    /// -p usb: the udev event relay, forked by us
+    relay: Option<i32>,
+}
+
+impl Started {
+    /// bwrap has exited and been waited for, and the sandbox with it.
+    fn sandbox_ended(&mut self) {
+        self.bwrap = None;
+        self.init = None;
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        for pid in [self.init, self.bwrap, self.relay].into_iter().flatten() {
+            stop(pid);
+        }
+        for pid in [self.bwrap, self.relay].into_iter().flatten() {
+            reap(pid);
+        }
+    }
+}
+
+/// Kill `pid`; one that is gone already has stopped.
+fn stop(pid: i32) {
+    // SAFETY: a plain syscall
+    if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            warn(format!("cannot stop process {pid}: {error}"));
+        }
+    }
+}
+
+/// Wait for our own child `pid` to end.
+fn reap(pid: i32) {
+    // SAFETY: our own child; its status is not wanted
+    if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0 {
+        warn(format!(
+            "waiting for process {pid}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+}
+
 /// Run bwrap with helpers that need its namespaces: spawn it held on the
 /// block fd, attach pasta (-n), start the udev event relay (-p usb) and
 /// the root server (-p root), set sysctls, release it, write the app's
-/// nested uid map, wait.
+/// nested uid map, wait. A failure on the way stops what was started.
 pub fn run(
     bwrap_args: &[OsString],
     app_wrap: &[String],
@@ -318,7 +417,7 @@ pub fn run(
     app_args: &[String],
     helpers: Helpers,
     pipes: Pipes,
-) -> i32 {
+) -> Result<i32, NetError> {
     let Helpers {
         net,
         userns_limit,
@@ -335,10 +434,9 @@ pub fn run(
     } = pipes;
     if let Some(net) = net {
         let mut w = fs::File::from(resolv.write);
-        or_warn(
-            "cannot write the sandbox's resolv.conf",
-            writeln!(w, "nameserver {}", net.dns_fwd),
-        );
+        if let Err(error) = writeln!(w, "nameserver {}", net.dns_fwd) {
+            warn(format!("cannot write the sandbox's resolv.conf: {error}"));
+        }
     } // closed: bwrap reads the data up to EOF
 
     let mut child = Command::new("bwrap")
@@ -351,31 +449,26 @@ pub fn run(
         .arg(app)
         .args(app_args)
         .spawn()
-        .unwrap_or_else(|e| die(1, format!("cannot run bwrap: {e}")));
+        .map_err(|source| NetError::Bwrap { source })?;
+    let mut started = Started {
+        bwrap: Some(child.id() as i32),
+        ..Started::default()
+    };
     forward_signals_to(&child);
     // the child's ends: it has them, nobody spawned later should
     drop(status.write);
     drop(block.read);
     drop(resolv.read);
     drop(data_fds);
-    let kill_all = |pids: &[i32]| {
-        for p in pids {
-            if *p > 0 {
-                unsafe { libc::kill(*p, libc::SIGKILL) };
-            }
-        }
-    };
 
     // the first status message arrives once the namespaces exist; it also
     // carries namespace inode numbers, so pick the child-pid field specifically.
     // The pipe stays open until bwrap has exited: bwrap writes the app's exit
     // status there too, and a closed read end would kill it with SIGPIPE
     let status_read = fs::File::from(status.read);
-    let line = read_line_timeout(&status_read, Duration::from_secs(10)).unwrap_or_default();
-    let child_pid = parse_child_pid(&line).unwrap_or_else(|| {
-        kill_all(&[child.id() as i32]);
-        die(1, "bwrap did not report a child pid")
-    });
+    let line = read_line_timeout(&status_read, STATUS_TIMEOUT).unwrap_or_default();
+    let child_pid = parse_child_pid(&line).ok_or(NetError::NoChildPid)?;
+    started.init = Some(child_pid);
 
     if let Some(net) = net {
         let mut pasta = vec!["--config-net".to_string(), "--quiet".into()];
@@ -391,8 +484,7 @@ pub fn run(
         ]);
         let pasta_ref: Vec<&str> = pasta.iter().map(String::as_str).collect();
         if !run_tool("pasta", &pasta_ref) {
-            kill_all(&[child_pid, child.id() as i32]);
-            die(1, "pasta failed (is the passt package installed?)");
+            return Err(NetError::Pasta);
         }
         let in_netns = |cmd: &[&str]| {
             Command::new("nsenter")
@@ -415,8 +507,9 @@ pub fn run(
             ]);
             let pasta_ref: Vec<&str> = pasta.iter().map(String::as_str).collect();
             if !run_tool("pasta", &pasta_ref) {
-                kill_all(&[child_pid, child.id() as i32]);
-                die(1, format!("pasta failed for {iface}"));
+                return Err(NetError::PastaVia {
+                    iface: iface.clone(),
+                });
             }
             // the default route stays the first interface's; the host may
             // have several through this one (metrics), so until none is left
@@ -457,28 +550,24 @@ pub fn run(
             .status()
             .is_ok_and(|s| s.success());
         if !limited {
-            kill_all(&[child_pid, child.id() as i32]);
-            die(1, "--snap: cannot limit user namespaces in the sandbox");
+            return Err(NetError::SnapLimit);
         }
     }
-    let relay = if usb {
-        crate::uevent::forward(child_pid)
-    } else {
-        None
-    };
+    if usb {
+        started.relay = crate::uevent::forward(child_pid);
+    }
     if let Some(host) = askroot {
         host.start(child_pid);
     }
 
     let sandbox_ns = crate::unroot::namespace_of(child_pid);
     // network is up; release the app
-    or_warn(
-        "cannot release the app",
-        fs::File::from(block.write).write_all(b"\n"),
-    );
+    if let Err(error) = fs::File::from(block.write).write_all(b"\n") {
+        warn(format!("cannot release the app: {error}"));
+    }
     // the released app now creates its nested userns and waits for its map
     if unroot {
-        crate::unroot::map_or_warn(child_pid, sandbox_ns.as_deref());
+        crate::unroot::map_or_warn(child_pid, sandbox_ns.as_deref())?;
     }
     // everything a run can join is there: from here on the runs are counted
     if let Some(keep) = keep {
@@ -486,14 +575,11 @@ pub fn run(
     }
     let status = child
         .wait()
-        .unwrap_or_else(|e| die(1, format!("waiting for bwrap: {e}")));
+        .map_err(|source| NetError::WaitBwrap { source })?;
+    started.sandbox_ended();
     drop(status_read);
-    if let Some(pid) = relay {
-        kill_all(&[pid]);
-        // SAFETY: reaping our own child
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-    }
-    exit_code(status)
+    drop(started); // the relay
+    Ok(exit_code(status))
 }
 
 /// The "child-pid" field of bwrap's JSON status line.
@@ -542,20 +628,21 @@ mod tests {
 
     #[test]
     fn defaults_without_an_interface() {
-        let n = configure(None, &[], false, &Listen::Auto);
+        let n = configure(None, &[], false, &Listen::Auto).unwrap();
         assert!(n.listen_args.is_empty());
         assert_eq!(n.pasta_ip, ["-4"]);
         assert!(n.out_args.is_empty());
         assert_eq!(n.fwd_args, ["--dns-forward", "169.254.1.1"]);
         assert_eq!(n.dns_fwd, "169.254.1.1");
         assert!(configure(None, &[], true, &Listen::Auto)
+            .unwrap()
             .pasta_ip
             .is_empty());
     }
 
     #[test]
     fn further_interfaces() {
-        let n = configure(Some("lo"), &["lo".into()], false, &Listen::Auto);
+        let n = configure(Some("lo"), &["lo".into()], false, &Listen::Auto).unwrap();
         assert_eq!(n.out_args, ["-i", "lo", "--outbound-if4", "lo"]);
         assert!(n.fwd_args.is_empty()); // DNS moves to the further interface
         assert_eq!(
@@ -565,6 +652,15 @@ mod tests {
         let later = via_args("tun1", false, "169.254.1.1");
         assert_eq!(later[..3], ["-i", "tun1", "-t"]);
         assert!(!later.contains(&"--dns-forward".to_string()));
+    }
+
+    #[test]
+    fn an_unknown_interface_is_named() {
+        let unknown = "sandpad-none0";
+        match configure(Some("lo"), &[unknown.into()], false, &Listen::Auto) {
+            Err(NetError::NoInterface { iface }) => assert_eq!(iface, unknown),
+            other => panic!("expected NoInterface, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]
@@ -608,7 +704,7 @@ mod tests {
 
     #[test]
     fn pipes_are_inheritable_on_the_child_side() {
-        let p = Pipes::new();
+        let p = Pipes::new().unwrap();
         let flags = |fd: &OwnedFd| unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
         for child_end in [&p.status.write, &p.block.read, &p.resolv.read] {
             assert_eq!(flags(child_end) & libc::FD_CLOEXEC, 0);
@@ -620,7 +716,7 @@ mod tests {
 
     #[test]
     fn line_with_and_without_data() {
-        let p = Pipe::new();
+        let p = Pipe::new().unwrap();
         fs::File::from(p.write).write_all(b"hello\nrest").unwrap();
         let r = fs::File::from(p.read);
         assert_eq!(
@@ -631,7 +727,7 @@ mod tests {
             read_line_timeout(&r, Duration::from_millis(50)).as_deref(),
             Some("rest") // the pipe stays usable: EOF without a newline still yields the data
         );
-        let p = Pipe::new(); // nothing ever written: times out
+        let p = Pipe::new().unwrap(); // nothing ever written: times out
         assert_eq!(
             read_line_timeout(&fs::File::from(p.read), Duration::from_millis(50)),
             None

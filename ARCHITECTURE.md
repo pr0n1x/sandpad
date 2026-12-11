@@ -137,7 +137,7 @@ process's exit ([How a run fails](#how-a-run-fails)).
 
 A failure travels up as a value. Each module boundary has one error enum
 — `CliError`, `BoxError` (`boxdir`, `owned`), `JoinError`,
-`NetError` (`net`, `unroot`, `uevent`, `tty`), `AskError` in `sandpad-askroot` — and
+`NetError` (`net`, `unroot`), `AskError` in `sandpad-askroot` — and
 a function that can fail returns its module's. `owned` returns `BoxError`
 too: what `--own` names is part of preparing the box. `run()` returns
 `Result<ExitCode, RunError>`, where `RunError` holds the failures of
@@ -452,6 +452,16 @@ the app has not started yet:
 
 `resolv.conf` inside is a file handed to bwrap from a pipe, naming pasta's
 DNS forwarder.
+
+What keeps the sandbox from starting is a `NetError`: a pipe that cannot
+be made, an `-n=IFACE` that does not exist, a bwrap that cannot be run or
+reports no init, a pasta that fails, a `--snap` limit that cannot be
+written, an `nsenter` that cannot be run for the uid map. The processes
+`net::run` started — bwrap, the init, the udev relay — are held by one
+guard (`Started`) until bwrap has been waited for; an error that leaves
+the function before then kills them and reaps bwrap and the relay. The
+sysctl `ping_group_range`, the release of the app and a uid map that was
+not written are steps the run goes on without, each with a warning.
 
 ## The box and its system layers
 

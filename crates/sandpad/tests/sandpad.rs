@@ -1406,6 +1406,67 @@ fn net_with_root_keeps_root() {
     assert_eq!(mounts_under(&s.box_dir().join(".mnt")), 0);
 }
 
+/// How long the processes of a sandbox that failed to start may take to
+/// disappear from /proc once sandpad has exited: the init is reaped by
+/// whoever inherits it.
+const GONE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pids of processes whose command line mentions `dir`.
+fn processes_mentioning(dir: &Path) -> Vec<String> {
+    let dir = dir.to_str().unwrap();
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter(|entry| {
+            fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains(dir))
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn a_network_that_cannot_be_set_up_is_one_line_and_stops_the_sandbox() {
+    require!(bwrap_works(), "bwrap can't create a sandbox here");
+    let s = Scratch::new("pasta-fails");
+    // a pasta that refuses every sandbox, found before the real one
+    let bin = s.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let pasta = bin.join("pasta");
+    fs::write(&pasta, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&pasta, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let o = s
+        .sandpad()
+        .env("PATH", path)
+        .args(["-n", "-b"])
+        .arg(s.box_dir())
+        .args(["sh", "-c", "echo started"])
+        .output()
+        .expect("runs sandpad");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        stderr(&o),
+        "sandpad: pasta failed (is the passt package installed?)\n"
+    );
+    assert!(o.stdout.is_empty(), "the app never started");
+    let deadline = Instant::now() + GONE_TIMEOUT;
+    loop {
+        let left = processes_mentioning(&s.box_dir());
+        if left.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "left running: {left:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A real controlling terminal, with a host shell in its initial foreground
 /// group. The shell waits after the sandbox exits so the test can check the
 /// hand-back while that group still exists.

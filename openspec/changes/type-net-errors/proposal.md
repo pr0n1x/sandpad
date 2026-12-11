@@ -11,9 +11,10 @@ the same path.
 ## What Changes
 
 - `NetError` (thiserror) in `net.rs`; `net::run`, the pipe setup and
-  `net::config` return it, and `unroot` with them, `RunError` takes it with `#[from]`.
-- A guard owns the processes `net::run` started and kills them when an
-  error leaves the function, in place of the four `kill_all` calls.
+  `net::configure` return it, and `unroot` with them, `RunError` takes it with `#[from]`.
+- A guard owns the processes `net::run` started — bwrap, the sandbox's
+  init, the udev relay — and kills them when an error leaves the
+  function, in place of the four `kill_all` calls and the relay's own.
 - The `--snap` limit, added as a `die` by ban-discarded-results, is a
   variant.
 - The three `or_warn` calls are written out in place.
