@@ -24,7 +24,8 @@ context: |
   a planning artifact or a follow-up.
   How a change moves through branches, worktrees and commits is
   agents/task-workflow.md; every artifact follows it. This project's values
-  for it: the base branch is main, and work lands on it; worktrees
+  for it: the base branches are main and develop, work lands on develop, and a
+  release is made from main only; worktrees
   live in the sibling ../sandpad-worktrees/.
   Change names are verb-led kebab-case and unnumbered (add-screen-portal).
   Capability paths are flat and name a lasting behaviour, never the work

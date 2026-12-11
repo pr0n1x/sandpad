@@ -20,10 +20,10 @@ every state, and its branches and worktrees are named after it.
 |---|---|---|
 | backlog | the change has no `tasks.md` (`openspec list` shows `No tasks`) | captured, not yet specified — a title and the reason are enough; a design change's child also has its proposal and design |
 | in work | the change has a `tasks.md` | specified and being worked on |
-| archive | `openspec/changes/archive/YYYY-MM-DD-<change>/` | merged into the base branch, its requirements folded into `openspec/specs/` |
+| archive | `openspec/changes/archive/YYYY-MM-DD-<change>/` | merged into `develop`, its requirements folded into `openspec/specs/` |
 
 - Capturing an idea is `openspec new change <change> --description
-  "<reason>"`, committed on the base branch like any other change — the
+  "<reason>"`, committed on `develop` like any other change — the
   backlog is the same from every worktree. A design change captures the
   changes it specifies with their proposal and design as well (see
   "Design changes").
@@ -54,14 +54,14 @@ every state, and its branches and worktrees are named after it.
   and its Status line. Whoever appends an entry lists the
   log first and opens the entries the new one supersedes. The whole log is
   read only when the user asks for it.
-- The proposal lands on the base branch **before** any task branch is cut,
+- The proposal lands on `develop` **before** any task branch is cut,
   so every worktree starts from the spec.
 - A change that alters no behaviour (tooling, a refactor, docs) sets
   `skip_specs: true` in its `.openspec.yaml`. Specs are written for what
   a change touches; nothing is back-filled for code that is not changing.
 - A follow-up or a fix is a new change; its proposal links the parent.
 - **Archiving is the task's final commit**: `/opsx:archive <change>`
-  (`openspec archive <change> --yes`) on the base branch, once the tasks are
+  (`openspec archive <change> --yes`) on `develop`, once the tasks are
   done and the user has reviewed the work. A change still under
   `openspec/changes/` is not finished, whatever the code says — and that
   folder is the only marker of unfinished work; the commits carry none.
@@ -104,7 +104,7 @@ schema and passes through the same states; what differs is where its
 output goes.
 
 A design holds several kinds of content, and each has one home. A design
-change writes each kind into its home, all on the base branch:
+change writes each kind into its home, all on `develop`:
 
 - **How parts relate — a requirement spec.** A design that covers several
   changes, crates, services or other separate parts — a contract between
@@ -186,8 +186,9 @@ several parts share.
 
 Two kinds of branch exist, with different rules:
 
-- **Base branches**: `main` (or `master`) and, where it exists, `develop`.
-  Owned by the orchestrator; what is released comes from here.
+- **Base branches**: `main` and `develop`. Owned by the orchestrator.
+  Work lands on `develop`; `main` is what is released, and only follows
+  `develop` (see "Commits").
 - **Task branches**: `task/<change>/<subtask>`, one per subtask, each in its
   own worktree (see "Multi-agent execution"). When a task needs a branch of
   its own — several subtasks integrated before anything reaches a base
@@ -195,11 +196,11 @@ Two kinds of branch exist, with different rules:
   `task/<change>` cannot coexist with `task/<change>/…` refs, hence the
   suffix.
 - **A subtask branch starts from `task/<change>/main` when that branch
-  exists**, otherwise from the tip of the base branch work lands on. The
+  exists**, otherwise from the tip of `develop` work lands on. The
   worktree script does this on its own; a branch made by hand follows the
   same rule.
 
-**Base branch drift.** If `main`/`master` is ahead of `develop`, the work stops
+**Base branch drift.** If `main` is ahead of `develop`, the work stops
 until that is resolved — or the orchestrator opens the task-level branch
 `task/<change>/main` and continues there. **Which branch it is created from
 is the user's call**: ask before creating it.
@@ -208,12 +209,12 @@ is the user's call**: ask before creating it.
 
 Whether a change is finished is read from OpenSpec — its folder is still
 under `openspec/changes/` — never from its commits. Partial work may land
-on a base branch, `main` included, as long as it breaks nothing: `just p`
+on `develop` as long as it breaks nothing: `just p`
 green, and what is incomplete is inert until a later commit completes it.
 There is no commit prefix for unfinished work and no later rewrite of
 history to remove one.
 
-**On a base branch** (`main`/`master`/`develop`):
+**On a base branch** (`main`/`develop`):
 
 - **Every commit is explicitly approved by the user.** Never commit on your
   own initiative — not after finishing a change, not "to checkpoint", not
@@ -224,6 +225,21 @@ history to remove one.
   it onto the tip of the base branch (or of the task-level branch) and
   fast-forwarding (`git merge --ff-only`) — never a merge commit. Published
   history is never rewritten.
+- **Nothing is committed on `main`, and `main` only moves onto a commit
+  the user has signed.** Commits on `develop` and on task branches carry
+  no signature, so no agent ever needs the user's key. Right before `main`
+  is fast-forwarded, the user signs the tip of `develop` — `git commit
+  --amend --no-edit -S` while it is unpushed, a signed release commit
+  otherwise — and that one signature vouches for the history under it.
+  `just main-ff` checks the tip and fast-forwards; the
+  `reference-transaction` hook in `.githooks/` (enabled once per clone
+  with `just git-hooks`) refuses every other way of moving `main` onto an
+  unsigned commit. Signing is the user's act: an agent never passes `-S`
+  and never works around the hook.
+- **A release is made from `main` only.** The version commit is made on
+  `develop` like any other, signed by the user and fast-forwarded to;
+  the tag, `cargo publish` and the GitHub release are then made from the
+  checkout of `main`, on the commit `main` points at.
 
 **On any other branch** (task branches in worktrees):
 
@@ -232,7 +248,7 @@ history to remove one.
   be green before a subtask is reported finished.
 
 **Always** (both kinds of branch): nothing is pushed, tagged, published
-or released without the user. Integrated work sits on the base branch until
+or released without the user. Integrated work sits on `develop` until
 the user says to release it. Never `--no-verify`, never AI attribution in a message
 (see AGENTS.md, "Git & commits").
 

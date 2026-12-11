@@ -126,15 +126,25 @@ Read the matching guide from `agents/` before working in its area:
 
 ## Git & commits
 
-- **Every commit on the base branch (`main`) must be explicitly approved by
-  the user.** Never commit on your own initiative — not after finishing a
-  change, not "to checkpoint", not because a task looks done. Stage and
-  propose, then wait for the user to say so; on a task branch in a worktree
-  an agent commits freely. Whether a change is finished is read from its
-  folder under `openspec/changes/`, never from a commit message — partial
-  work may land on the base branch as long as nothing breaks. History on
-  the base branch is linear: rebase and fast-forward, never a merge commit.
-  The full rules are in [agents/task-workflow.md](./agents/task-workflow.md).
+- **Every commit on a base branch (`main`/`develop`) must be explicitly
+  approved by the user.** Never commit on your own initiative — not after
+  finishing a change, not "to checkpoint", not because a task looks done.
+  Stage and propose, then wait for the user to say so; on a task branch in
+  a worktree an agent commits freely. Whether a change is finished is read
+  from its folder under `openspec/changes/`, never from a commit message —
+  partial work may land on a base branch as long as nothing breaks.
+  History on a base branch is linear: rebase and fast-forward, never a
+  merge commit. The full rules are in
+  [agents/task-workflow.md](./agents/task-workflow.md).
+- **Work lands on `develop`; nothing is committed on `main`.** `main` only
+  moves by fast-forward onto a commit of `develop` the user has signed
+  (`just main-ff`); commits on `develop` and on task branches are
+  unsigned. Signing is the user's act — never pass `-S`, never work around
+  the guard hook (`.githooks/reference-transaction`, enabled once per
+  clone with `just git-hooks`).
+- **A release is made from `main` only**: the version tag, the crates.io
+  publish and the GitHub release all name a commit `main` is on — never
+  `develop`, never a task branch.
 - Don't auto-commit/push; ask first. Never force-push, never `--no-verify`.
   Nothing is tagged, published to crates.io or released without the user.
 - Never add AI co-authoring (no `Co-Authored-By: Claude ...` trailers, no AI
