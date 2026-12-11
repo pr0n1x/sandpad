@@ -36,8 +36,8 @@ shim.
    unstable cargo (`-Z bindeps`), ruled out while the workspace builds on
    stable.
 
-The agent's leaning is 3, with 1 beside it for speed; the choice is the
-user's.
+Taken: 3, alone (D2). The step is `build_helpers`, called from
+`Scratch::new`.
 
 ## The timeout
 
@@ -47,8 +47,10 @@ the scratch directory of a failed test kept and read before anything is
 removed. If it does not come back in a number of runs agreed with the
 user, that is recorded and the matter closed.
 
+It did not come back in 35 runs (D3).
+
 ## Risks / Trade-offs
 
 - Approach 3 makes the test binary call cargo: it needs `CARGO` (set by
-  cargo for tests) and the workspace root (`CARGO_WORKSPACE_PATH` in the
-  recipe, or derived from `CARGO_MANIFEST_DIR`).
+  cargo for tests) and a directory of the workspace to run in
+  (`CARGO_MANIFEST_DIR`).

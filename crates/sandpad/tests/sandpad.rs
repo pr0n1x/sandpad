@@ -18,6 +18,37 @@ use std::time::{Duration, Instant};
 
 const SANDPAD: &str = env!("CARGO_BIN_EXE_sandpad");
 
+/// The package whose binaries sandpad runs from beside itself: the root
+/// helper's shim and dialog.
+const HELPERS: &str = "sandpad-askroot";
+
+/// Build the helper binaries next to the `sandpad` under test, once per
+/// run. `cargo test` builds `sandpad` only, and would leave the tests to
+/// whatever helpers an earlier `cargo build` put there, or to none.
+fn build_helpers() {
+    static BUILT: OnceLock<()> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let beside = Path::new(SANDPAD)
+            .parent()
+            .expect("sandpad is in a directory");
+        let profile = match beside.file_name().and_then(|name| name.to_str()) {
+            Some("debug") => "dev",
+            Some(name) => name,
+            None => panic!("no profile directory in {SANDPAD}"),
+        };
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["build", "--quiet", "--bins", "--package", HELPERS])
+            .args(["--profile", profile])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .status()
+            .expect("runs cargo");
+        assert!(status.success(), "cargo build of {HELPERS}: {status}");
+        let shim = beside.join("sandpad-askroot-shim");
+        assert!(shim.is_file(), "{} was not built", shim.display());
+    });
+}
+
 /// Skip the test, with the reason, when a host prerequisite is missing.
 macro_rules! require {
     ($cond:expr, $why:expr) => {
@@ -39,6 +70,7 @@ struct Scratch {
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
+        build_helpers();
         let dir = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
             .join("tmp/sandpad-tests")
             .join(format!("it-{name}-{}", std::process::id()));
@@ -1459,6 +1491,9 @@ impl Pty {
         self.master.write_all(input.as_bytes()).unwrap();
     }
 
+    /// Read until `marker` shows; a wait that gives up is reported at the
+    /// caller's line.
+    #[track_caller]
     fn until(&mut self, marker: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !self.output.contains(marker) {

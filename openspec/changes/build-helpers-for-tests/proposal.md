@@ -45,5 +45,4 @@ and its scratch directory was not kept.
 
 ## Impact
 
-`justfile` or `crates/sandpad/build.rs`/`Cargo.toml` (see the design),
 `crates/sandpad/tests/sandpad.rs`. No change to what sandpad does.

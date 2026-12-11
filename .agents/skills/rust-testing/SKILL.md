@@ -14,6 +14,11 @@ description: Where tests live in this workspace and what they must and must not 
   real options, assert on its exit status, its stdout and stderr, and what
   it left in the box. Each scenario of a requirement in `openspec/specs/`
   is a candidate for one such test.
+- **The integration tests build the helper binaries they run**
+  (`build_helpers`, from `Scratch::new`): `cargo test` builds `sandpad`
+  only, and sandpad runs the root helper's shim and dialog from beside
+  itself. A test that does not go through `Scratch` and needs them calls
+  it.
 
 ## What does not get a test
 
