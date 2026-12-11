@@ -50,6 +50,30 @@ release:
     @echo "Building release"
     cargo b -r
 
+# A release is made from main only (agents/task-workflow.md, "Commits"):
+# the checkout is on main, its tip is signed and nothing is uncommitted.
+# sandpad-ui is not on crates.io, so the crates are named; cargo orders
+# them. Extra arguments go to cargo: `just publish --dry-run`.
+# Publish sandpad-askroot and sandpad to crates.io from a signed main.
+publish *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd '{{justfile_directory()}}'
+    branch=$(git branch --show-current)
+    if [ "$branch" != main ]; then
+        echo "publish: a release is made from main, and this checkout is on ${branch:-a detached commit}." >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "publish: the working tree has uncommitted changes." >&2
+        exit 1
+    fi
+    if ! git verify-commit HEAD 2>/dev/null; then
+        echo "publish: main's tip $(git rev-parse --short HEAD) is not signed." >&2
+        exit 1
+    fi
+    cargo publish -p sandpad-askroot -p sandpad {{args}}
+
 clean:
     @echo "Running cargo clean"
     cargo clean

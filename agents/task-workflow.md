@@ -238,8 +238,10 @@ history to remove one.
   and never works around the hook.
 - **A release is made from `main` only.** The version commit is made on
   `develop` like any other, signed by the user and fast-forwarded to;
-  the tag, `cargo publish` and the GitHub release are then made from the
-  checkout of `main`, on the commit `main` points at.
+  the tag, the crates.io publish (`just publish`, which refuses any
+  other branch, an unsigned tip and a dirty tree) and the GitHub release
+  are then made from the checkout of `main`, on the commit `main` points
+  at.
 
 **On any other branch** (task branches in worktrees):
 
