@@ -2,6 +2,7 @@
 //! flag in its corner, installed into the user's hicolor theme. The drawing
 //! is sandpad-icon.sh's, run from here.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -93,8 +94,18 @@ fn badge_args(base: &str, badge: &Badge, out: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why a badged icon was not drawn.
+#[derive(Debug, thiserror::Error)]
+pub enum IconError {
+    #[error("sandpad-icon.sh, which draws the badge, can't be run")]
+    Run { source: io::Error },
+    /// the script ran and failed; `said` is the last line of its stderr
+    #[error("badging the icon failed: {said}")]
+    Failed { said: String },
+}
+
 /// Badge icon `base` (a name or a path) and install the result as `out`.
-pub fn badge(base: &str, badge: &Badge, out: &str) -> Result<(), String> {
+pub fn badge(base: &str, badge: &Badge, out: &str) -> Result<(), IconError> {
     let run = |tool: &str| {
         Command::new(tool)
             .args(badge_args(base, badge, out))
@@ -102,15 +113,19 @@ pub fn badge(base: &str, badge: &Badge, out: &str) -> Result<(), String> {
     };
     let output = run("sandpad-icon.sh")
         .or_else(|_| run("sandpad-icon"))
-        .map_err(|e| format!("sandpad-icon.sh, which draws the badge, can't be run: {e}"))?;
+        .map_err(|source| IconError::Run { source })?;
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "badging the icon failed: {}",
-        said.lines().last().unwrap_or("no message").trim()
-    ))
+    Err(IconError::Failed {
+        said: last_line(&said).to_string(),
+    })
+}
+
+/// The line of a script's stderr that says why it failed: its last.
+fn last_line(said: &str) -> &str {
+    said.lines().last().unwrap_or("no message").trim()
 }
 
 pub const BUILTIN_FLAGS: [(&str, &str); 2] = [("ru", "Russian tricolour"), ("su", "Soviet")];
@@ -129,5 +144,17 @@ mod tests {
             badge_args("/a/b.png", &Badge::Flag("ru".into()), "x"),
             ["-o", "x", "-f", "ru", "--", "/a/b.png"]
         );
+    }
+
+    #[test]
+    fn a_failed_badge_says_the_scripts_last_line() {
+        let error = IconError::Failed {
+            said: last_line("drawing firefox\n  sandpad-icon: no flag 'xx'\n").to_string(),
+        };
+        assert_eq!(
+            crate::one_line(&error),
+            "badging the icon failed: sandpad-icon: no flag 'xx'"
+        );
+        assert_eq!(last_line(""), "no message");
     }
 }

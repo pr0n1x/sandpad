@@ -26,6 +26,26 @@ use sandpad::cli::{BindArg, BindKind, Cli, Joining, Permission};
 
 type Choice = Entity<SelectState<Vec<SharedString>>>;
 
+/// Why a draft was not saved: a field it cannot be saved with, or the
+/// failure of the step that draws its icon or writes its file.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    #[error("the launcher needs a name")]
+    NoName,
+    #[error("the launcher needs a command to run")]
+    NoCommand,
+    #[error("the icon to badge isn't found: '{base}'")]
+    NoBaseIcon { base: String },
+    #[error("'{name}' can't be the badged icon's name")]
+    BadIconName { name: String },
+    #[error("a flag of your own can't be picked here yet; use a built-in flag or a mark")]
+    OwnFlag,
+    #[error(transparent)]
+    Desktop(#[from] crate::desktop::DesktopError),
+    #[error(transparent)]
+    Icon(#[from] icon::IconError),
+}
+
 /// Make a text input the window re-renders on.
 fn input(
     window: &mut Window,
@@ -639,17 +659,20 @@ impl Draft {
 
     /// The icon to draw before the launcher is written: base icon, badge,
     /// the name it is installed under. `None` when an existing icon is used.
-    pub fn badge_request(&self, cx: &App) -> Result<Option<(String, icon::Badge, String)>, String> {
+    pub fn badge_request(
+        &self,
+        cx: &App,
+    ) -> Result<Option<(String, icon::Badge, String)>, SaveError> {
         if self.icon_mode != IconMode::Badge {
             return Ok(None);
         }
         let base = value(&self.badge_base, cx);
         let out = value(&self.badge_out, cx);
         if icon::find(&base).is_none() {
-            return Err(format!("the icon to badge isn't found: '{base}'"));
+            return Err(SaveError::NoBaseIcon { base });
         }
         if !crate::desktop::valid_id(&out) {
-            return Err(format!("'{out}' can't be the badged icon's name"));
+            return Err(SaveError::BadIconName { name: out });
         }
         let badge = if self.badge_kind == 0 {
             let mark = value(&self.badge_mark, cx);
@@ -663,10 +686,7 @@ impl Draft {
                 .unwrap_or(0);
             match icon::BUILTIN_FLAGS.get(row) {
                 Some((id, _)) => icon::Badge::Flag(id.to_string()),
-                None => return Err(
-                    "a flag of your own can't be picked here yet; use a built-in flag or a mark"
-                        .into(),
-                ),
+                None => return Err(SaveError::OwnFlag),
             }
         };
         Ok(Some((base, badge, out)))

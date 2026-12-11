@@ -12,9 +12,12 @@ usage mistakes.
 
 - A thiserror enum in each module that fails: `DesktopError`,
   `RunError` (the editor's, of a test launch), `IconError`; the editor's
-  `badge_request` and `write_draft` return a `SaveError` over them.
-- Notifications show the chain on one line, as `main` does elsewhere.
-- `main`'s argument mistakes become one `UsageError` printed in `main`.
+  `badge_request` and `write_draft` return a `SaveError` that holds the
+  draft's own checks and takes the other two with `#[from]`.
+- Notifications show the error and its causes on one line, as `main`
+  does elsewhere.
+- `main`'s argument mistakes become one `UsageError` printed in `main`;
+  `--help` is a value `parse_args` returns.
 - `ARCHITECTURE.md`, "sandpad-ui": where a failure is shown.
 
 ## Capabilities
@@ -26,4 +29,6 @@ usage mistakes.
 
 ## Impact
 
-`crates/ui/src/desktop.rs`, `run.rs`, `icon.rs`, `editor.rs`, `main.rs`. Not published; no other crate depends on it.
+`crates/ui/src/desktop.rs`, `run.rs`, `icon.rs`, `editor.rs`, `main.rs`,
+`theme.rs` (an error binding), and `thiserror` in `crates/ui/Cargo.toml`.
+Not published; no other crate depends on it.

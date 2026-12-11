@@ -15,8 +15,8 @@ const DARK_NAME: &str = "Sandpad Dark";
 /// `gpui_kit::init`, before any window.
 pub fn install(cx: &mut App) {
     let registry = ThemeRegistry::global_mut(cx);
-    if let Err(e) = registry.load_themes_from_str(DARK) {
-        eprintln!("sandpad-ui: the built-in dark theme does not parse: {e}");
+    if let Err(error) = registry.load_themes_from_str(DARK) {
+        eprintln!("sandpad-ui: the built-in dark theme does not parse: {error}");
         return;
     }
     let Some(config) = registry.themes().get(DARK_NAME).cloned() else {

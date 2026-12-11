@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 sandpad = { path = "../sandpad", version = "0.3.0" }
 gpui-kit.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

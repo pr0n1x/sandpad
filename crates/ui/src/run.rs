@@ -3,7 +3,7 @@
 //! says on stderr is kept, so a launch that fails can tell why.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -13,6 +13,34 @@ use crate::exec;
 
 /// How much of the command's stderr a failure report shows.
 const TAIL: u64 = 1500;
+
+/// Why a test launch did not start, or how it ended.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("there is no command to run")]
+    NoCommand,
+    #[error("cannot keep the command's messages")]
+    Log { source: io::Error },
+    #[error("{program} is not in PATH")]
+    NotInPath { program: String },
+    #[error("cannot run {program}")]
+    Spawn { program: String, source: io::Error },
+    #[error("lost track of the command")]
+    Lost { source: io::Error },
+    /// the command ended unsuccessfully; `said` is the end of its stderr
+    #[error("{}", failure(*.status, .said))]
+    Failed { status: ExitStatus, said: String },
+}
+
+/// How a command ended, and below it what it said last.
+fn failure(status: ExitStatus, said: &str) -> String {
+    let how = ended(status);
+    if said.is_empty() {
+        how
+    } else {
+        format!("{how}\n{said}")
+    }
+}
 
 /// A launched command and what it has written to stderr.
 pub struct Started {
@@ -44,13 +72,13 @@ fn nameless_file() -> std::io::Result<File> {
 }
 
 /// Start the command of an Exec line.
-pub fn start(exec_line: &str) -> Result<Started, String> {
+pub fn start(exec_line: &str) -> Result<Started, RunError> {
     let words = exec::command(exec_line);
     let Some((program, args)) = words.split_first() else {
-        return Err("there is no command to run".into());
+        return Err(RunError::NoCommand);
     };
-    let log = nameless_file().map_err(|e| format!("cannot keep the command's messages: {e}"))?;
-    let stderr = log.try_clone().map_err(|e| e.to_string())?;
+    let log = nameless_file().map_err(|source| RunError::Log { source })?;
+    let stderr = log.try_clone().map_err(|source| RunError::Log { source })?;
     let child = Command::new(program)
         .args(args)
         .current_dir(crate::desktop::home())
@@ -60,9 +88,14 @@ pub fn start(exec_line: &str) -> Result<Started, String> {
         // its own process group: a ^C in the UI's terminal is not for it
         .process_group(0)
         .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("{program} is not in PATH"),
-            _ => format!("cannot run {program}: {e}"),
+        .map_err(|source| match source.kind() {
+            io::ErrorKind::NotFound => RunError::NotInPath {
+                program: program.clone(),
+            },
+            _ => RunError::Spawn {
+                program: program.clone(),
+                source,
+            },
         })?;
     Ok(Started { child, log })
 }
@@ -70,21 +103,18 @@ pub fn start(exec_line: &str) -> Result<Started, String> {
 impl Started {
     /// `None` while the command runs. Once it has ended: `Ok` when it
     /// succeeded, else what went wrong, with the end of its stderr.
-    pub fn poll(&mut self) -> Option<Result<(), String>> {
+    pub fn poll(&mut self) -> Option<Result<(), RunError>> {
         let status = match self.child.try_wait() {
             Ok(None) => return None,
             Ok(Some(status)) => status,
-            Err(e) => return Some(Err(format!("lost track of the command: {e}"))),
+            Err(source) => return Some(Err(RunError::Lost { source })),
         };
         if status.success() {
             return Some(Ok(()));
         }
-        let said = self.tail();
-        let how = ended(status);
-        Some(Err(if said.is_empty() {
-            how
-        } else {
-            format!("{how}\n{said}")
+        Some(Err(RunError::Failed {
+            status,
+            said: self.tail(),
         }))
     }
 
@@ -96,8 +126,8 @@ impl Started {
             .seek(SeekFrom::Start(len.saturating_sub(TAIL)))
             .is_ok()
         {
-            if let Err(e) = self.log.read_to_end(&mut bytes) {
-                return format!("(its output could not be read: {e})");
+            if let Err(error) = self.log.read_to_end(&mut bytes) {
+                return format!("(its output could not be read: {error})");
             }
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -123,12 +153,13 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// How the command of `exec_line` ended, as a notification says it.
     fn outcome(exec_line: &str) -> Result<(), String> {
         let mut started = start(exec_line).unwrap();
         let limit = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(end) = started.poll() {
-                return end;
+                return end.map_err(|error| crate::one_line(&error));
             }
             assert!(Instant::now() < limit, "{exec_line} did not end");
             std::thread::sleep(Duration::from_millis(20));
@@ -160,10 +191,11 @@ mod tests {
 
     #[test]
     fn a_missing_command_is_named() {
+        let refusal = |exec_line| start(exec_line).err().map(|error| crate::one_line(&error));
         assert_eq!(
-            start("sandpad-no-such-command -x").err(),
-            Some("sandpad-no-such-command is not in PATH".into())
+            refusal("sandpad-no-such-command -x").as_deref(),
+            Some("sandpad-no-such-command is not in PATH")
         );
-        assert!(start("%u").is_err());
+        assert_eq!(refusal("%u").as_deref(), Some("there is no command to run"));
     }
 }

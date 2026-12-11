@@ -6459,6 +6459,7 @@ version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "sandpad",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -613,6 +613,16 @@ configuration of its own:
 - `editor.rs` is the form; `rules.rs` holds per-program prefills (window
   class, browser flags); `icon.rs` badges icons; `run.rs` launches.
 
+A failure is a value here too: `desktop` returns `DesktopError`, `icon`
+`IconError`, `run` its own `RunError` (of a test launch, not the
+launcher library's), and saving a draft `SaveError`, which holds the
+draft's own checks and takes `DesktopError` and `IconError` with
+`#[from]`. The window
+shows each in a notification as one line, the error and its causes
+joined with `: `. A command line the editor cannot start with is a
+`UsageError`, which `main` prints as `sandpad-ui: …` before exiting
+with status 2; nothing else ends the process.
+
 ## Things that are not symmetric
 
 Worth knowing before changing anything:

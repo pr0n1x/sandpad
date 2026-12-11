@@ -11,6 +11,8 @@ mod rules;
 mod run;
 mod theme;
 
+use std::process::ExitCode;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
@@ -22,7 +24,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use desktop::Entry;
-use editor::Draft;
+use editor::{Draft, SaveError};
 use exec::Launch;
 
 const USAGE: &str = "usage: sandpad-ui [--new | LAUNCHER_ID] [--size WxH] [--theme MODE]
@@ -34,6 +36,9 @@ const USAGE: &str = "usage: sandpad-ui [--new | LAUNCHER_ID] [--size WxH] [--the
   --theme MODE  system (default: follow the desktop's light/dark setting),
                 light or dark; the footer switches it too
 ";
+
+/// The exit status of a command line the editor cannot start with.
+const USAGE_STATUS: u8 = 2;
 
 /// Light or dark: the desktop's choice, or a fixed one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,51 +88,69 @@ struct Start {
     theme: ThemeChoice,
 }
 
-fn parse_args() -> Start {
-    let mut start = Start::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                std::process::exit(0);
-            }
-            "--new" => start.new = true,
-            "--size" => {
-                let v = args.next().unwrap_or_default();
-                match v
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                {
-                    Some(size) => start.size = Some(size),
-                    None => {
-                        eprintln!("sandpad-ui: --size wants WxH, got '{v}'");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            "--theme" => {
-                let v = args.next().unwrap_or_default();
-                match ThemeChoice::parse(&v) {
-                    Some(t) => start.theme = t,
-                    None => {
-                        eprintln!("sandpad-ui: --theme wants system, light or dark, got '{v}'");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            _ if a.starts_with('-') => {
-                eprintln!("sandpad-ui: unknown option '{a}'\n{USAGE}");
-                std::process::exit(2);
-            }
-            _ => start.open = Some(a.trim_end_matches(".desktop").to_string()),
-        }
-    }
-    start
+/// A command line the editor cannot start with.
+#[derive(Debug, thiserror::Error)]
+enum UsageError {
+    #[error("--size wants WxH, got '{value}'")]
+    Size { value: String },
+    #[error("--theme wants system, light or dark, got '{value}'")]
+    Theme { value: String },
+    #[error("unknown option '{option}'\n{}", USAGE)]
+    Unknown { option: String },
 }
 
-fn main() {
-    let start = parse_args();
+/// What the arguments ask for: `None` for the usage text, else how the
+/// window starts.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Start>, UsageError> {
+    let mut start = Start::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--new" => start.new = true,
+            "--size" => {
+                let value = args.next().unwrap_or_default();
+                let size = value
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                start.size = Some(size.ok_or(UsageError::Size { value })?);
+            }
+            "--theme" => {
+                let value = args.next().unwrap_or_default();
+                start.theme = ThemeChoice::parse(&value).ok_or(UsageError::Theme { value })?;
+            }
+            _ if arg.starts_with('-') => return Err(UsageError::Unknown { option: arg }),
+            _ => start.open = Some(arg.trim_end_matches(".desktop").to_string()),
+        }
+    }
+    Ok(Some(start))
+}
+
+/// An error and its causes on one line, joined with `: `, as a
+/// notification shows it.
+pub fn one_line(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut line = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        line.push_str(": ");
+        line.push_str(&error.to_string());
+        cause = error.source();
+    }
+    line
+}
+
+fn main() -> ExitCode {
+    let start = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(start)) => start,
+        Ok(None) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("sandpad-ui: {error}");
+            return ExitCode::from(USAGE_STATUS);
+        }
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -168,6 +191,7 @@ fn main() {
             .expect("failed to open the window");
             cx.activate(true);
         });
+    ExitCode::SUCCESS
 }
 
 /// What the right pane shows.
@@ -285,7 +309,7 @@ impl SandpadUi {
                 {
                     Ok(done) if done.success() => {}
                     Ok(done) => eprintln!("sandpad-ui: update-desktop-database: {done}"),
-                    Err(e) => eprintln!("sandpad-ui: update-desktop-database: {e}"),
+                    Err(error) => eprintln!("sandpad-ui: update-desktop-database: {error}"),
                 }
                 self.entries = desktop::sandboxed_entries();
                 match self.entries.iter().position(|e| e.path == path) {
@@ -301,20 +325,24 @@ impl SandpadUi {
                     cx,
                 );
             }
-            Err(why) => window.push_notification(
-                Notification::error(why).title(if creating { "Not created" } else { "Not saved" }),
+            Err(error) => window.push_notification(
+                Notification::error(one_line(&error)).title(if creating {
+                    "Not created"
+                } else {
+                    "Not saved"
+                }),
                 cx,
             ),
         }
     }
 
-    fn write_draft(d: &Draft, cx: &App) -> Result<std::path::PathBuf, String> {
+    fn write_draft(d: &Draft, cx: &App) -> Result<std::path::PathBuf, SaveError> {
         let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
         if text(&d.name).is_empty() {
-            return Err("the launcher needs a name".into());
+            return Err(SaveError::NoName);
         }
         if text(&d.program).is_empty() {
-            return Err("the launcher needs a command to run".into());
+            return Err(SaveError::NoCommand);
         }
         let dir = desktop::user_applications_dir();
         let id = text(&d.id);
@@ -323,7 +351,12 @@ impl SandpadUi {
         if let Some((base, badge, out)) = d.badge_request(cx)? {
             icon::badge(&base, &badge, &out)?;
         }
-        desktop::write_entry(&dir, &id, &d.desktop_file(cx), d.existing.as_deref())
+        Ok(desktop::write_entry(
+            &dir,
+            &id,
+            &d.desktop_file(cx),
+            d.existing.as_deref(),
+        )?)
     }
 
     pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,8 +389,11 @@ impl SandpadUi {
         let exec = d.launch(&[], cx).to_exec();
         let mut started = match run::start(&exec) {
             Ok(started) => started,
-            Err(why) => {
-                window.push_notification(Notification::error(why).title("Not launched"), cx);
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(one_line(&error)).title("Not launched"),
+                    cx,
+                );
                 return;
             }
         };
@@ -374,7 +410,8 @@ impl SandpadUi {
                     break end;
                 }
             };
-            if let Err(why) = end {
+            if let Err(error) = end {
+                let why = one_line(&error);
                 let shown = this.update_in(cx, |_, window, cx| {
                     window.push_notification(
                         Notification::error(why.clone()).title(format!("{name}: failed")),
@@ -693,5 +730,47 @@ impl Render for SandpadUi {
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(cx))
             .child(div().flex_1().min_w_0().h_full().child(right))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{one_line, parse_args, Start, ThemeChoice, USAGE};
+
+    fn parse(args: &[&str]) -> Result<Option<Start>, String> {
+        parse_args(args.iter().map(|arg| arg.to_string())).map_err(|error| one_line(&error))
+    }
+
+    #[test]
+    fn the_command_line_says_how_the_window_starts() {
+        let start = parse(&[
+            "--size",
+            "800x600",
+            "--theme",
+            "dark",
+            "firefox-runet.desktop",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(start.size, Some((800., 600.)));
+        assert_eq!(start.theme, ThemeChoice::Dark);
+        assert_eq!(start.open.as_deref(), Some("firefox-runet"));
+        assert_eq!(parse(&["--new", "--help"]), Ok(None));
+    }
+
+    #[test]
+    fn a_command_line_mistake_is_named() {
+        assert_eq!(
+            parse(&["--size", "800"]),
+            Err("--size wants WxH, got '800'".into())
+        );
+        assert_eq!(
+            parse(&["--theme"]),
+            Err("--theme wants system, light or dark, got ''".into())
+        );
+        assert_eq!(
+            parse(&["--colour"]),
+            Err(format!("unknown option '--colour'\n{USAGE}"))
+        );
     }
 }

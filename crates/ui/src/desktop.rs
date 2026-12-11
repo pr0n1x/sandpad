@@ -3,6 +3,7 @@
 //! scans the UI runs: the user's sandboxed launchers and the system's apps.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// One line of a group: kept verbatim so a file edited here still looks like
@@ -295,20 +296,39 @@ pub fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
 }
 
+/// Why a launcher was not written.
+#[derive(Debug, thiserror::Error)]
+pub enum DesktopError {
+    #[error("'{id}' can't be a file name: use letters, digits, '.', '-', '_' and '+'")]
+    BadId { id: String },
+    /// a launcher of that name that is not the one being edited
+    #[error("{path} already exists; pick another file name")]
+    Exists { path: PathBuf },
+    #[error("creating {path}")]
+    CreateDir { path: PathBuf, source: io::Error },
+    #[error("writing {path}")]
+    Write { path: PathBuf, source: io::Error },
+    /// the write failed and the temporary file could not be removed either
+    #[error("writing {path} ({temporary} is left: {left})")]
+    WriteLeft {
+        path: PathBuf,
+        temporary: PathBuf,
+        left: io::Error,
+        source: io::Error,
+    },
+    #[error("saved, but the old {path} is still there")]
+    Remove { path: PathBuf, source: io::Error },
+}
+
 /// Where launcher `id` goes in `dir`, unless another file is there: only
 /// the launcher being edited (`replacing`) may be written over.
-pub fn target_for(dir: &Path, id: &str, replacing: Option<&Path>) -> Result<PathBuf, String> {
+pub fn target_for(dir: &Path, id: &str, replacing: Option<&Path>) -> Result<PathBuf, DesktopError> {
     if !valid_id(id) {
-        return Err(format!(
-            "'{id}' can't be a file name: use letters, digits, '.', '-', '_' and '+'"
-        ));
+        return Err(DesktopError::BadId { id: id.to_string() });
     }
     let target = dir.join(format!("{id}.desktop"));
     if target.exists() && replacing != Some(target.as_path()) {
-        return Err(format!(
-            "{} already exists; pick another file name",
-            target.display()
-        ));
+        return Err(DesktopError::Exists { path: target });
     }
     Ok(target)
 }
@@ -321,32 +341,33 @@ pub fn write_entry(
     id: &str,
     file: &DesktopFile,
     replacing: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, DesktopError> {
     let target = target_for(dir, id, replacing)?;
-    let failed = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    fs::create_dir_all(dir).map_err(|e| failed(&format!("creating {}", dir.display()), e))?;
-    let tmp = dir.join(format!(".{id}.desktop.tmp"));
-    fs::write(&tmp, file.to_text())
-        .and_then(|_| fs::rename(&tmp, &target))
-        .map_err(|e| {
-            let what = match fs::remove_file(&tmp) {
-                Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
-                    format!(
-                        "writing {} ({} is left: {left})",
-                        target.display(),
-                        tmp.display()
-                    )
-                }
-                _ => format!("writing {}", target.display()),
-            };
-            failed(&what, e)
-        })?;
+    fs::create_dir_all(dir).map_err(|source| DesktopError::CreateDir {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let temporary = dir.join(format!(".{id}.desktop.tmp"));
+    if let Err(source) =
+        fs::write(&temporary, file.to_text()).and_then(|()| fs::rename(&temporary, &target))
+    {
+        return Err(match fs::remove_file(&temporary) {
+            Err(left) if left.kind() != io::ErrorKind::NotFound => DesktopError::WriteLeft {
+                path: target,
+                temporary,
+                left,
+                source,
+            },
+            _ => DesktopError::Write {
+                path: target,
+                source,
+            },
+        });
+    }
     if let Some(old) = replacing.filter(|old| *old != target) {
-        fs::remove_file(old).map_err(|e| {
-            failed(
-                &format!("saved, but the old {} is still there", old.display()),
-                e,
-            )
+        fs::remove_file(old).map_err(|source| DesktopError::Remove {
+            path: old.to_path_buf(),
+            source,
         })?;
     }
     Ok(target)
@@ -431,11 +452,11 @@ mod tests {
         let dir = home()
             .join("tmp/sandpad-tests")
             .join(format!("ui-write-{}", std::process::id()));
-        if let Err(e) = fs::remove_dir_all(&dir) {
+        if let Err(error) = fs::remove_dir_all(&dir) {
             assert_eq!(
-                e.kind(),
-                std::io::ErrorKind::NotFound,
-                "{}: {e}",
+                error.kind(),
+                io::ErrorKind::NotFound,
+                "{}: {error}",
                 dir.display()
             );
         }
@@ -446,8 +467,11 @@ mod tests {
         assert_eq!(a, apps.join("a.desktop"));
         assert_eq!(fs::read_to_string(&a).unwrap(), SAMPLE);
         // another new one may not take its name; saving itself again may
-        let e = write_entry(&apps, "a", &file, None).unwrap_err();
-        assert!(e.contains("already exists"), "{e}");
+        let error = write_entry(&apps, "a", &file, None).unwrap_err();
+        assert_eq!(
+            crate::one_line(&error),
+            format!("{} already exists; pick another file name", a.display())
+        );
         let mut edited = file.clone();
         edited.group_mut(MAIN).set("Name", "Edited");
         write_entry(&apps, "a", &edited, Some(&a)).unwrap();
@@ -458,7 +482,11 @@ mod tests {
         write_entry(&apps, "c", &file, None).unwrap();
         assert!(write_entry(&apps, "c", &edited, Some(&b)).is_err());
         assert!(b.is_file());
-        assert!(write_entry(&apps, "no/slash", &file, None).is_err());
+        let error = write_entry(&apps, "no/slash", &file, None).unwrap_err();
+        assert_eq!(
+            crate::one_line(&error),
+            "'no/slash' can't be a file name: use letters, digits, '.', '-', '_' and '+'"
+        );
         // nothing but the launchers is left behind
         let mut left: Vec<String> = fs::read_dir(&apps)
             .unwrap()
@@ -466,6 +494,24 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["b.desktop", "c.desktop"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_that_fails_names_the_file_and_its_cause() {
+        let dir = home()
+            .join("tmp/sandpad-tests")
+            .join(format!("ui-unwritable-{}", std::process::id()));
+        // a file where the applications directory should be
+        fs::create_dir_all(&dir).unwrap();
+        let apps = dir.join("applications");
+        fs::write(&apps, "").unwrap();
+        let error = write_entry(&apps, "a", &DesktopFile::parse(SAMPLE), None).unwrap_err();
+        let cause = fs::create_dir_all(&apps).unwrap_err();
+        assert_eq!(
+            crate::one_line(&error),
+            format!("creating {}: {cause}", apps.display())
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
