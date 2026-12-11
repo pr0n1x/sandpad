@@ -16,11 +16,5 @@ itself, through `util::die`.
 |---|---|---|---|
 | 2 | `type-askroot-errors` | `AskError`; the askroot library, its binaries, the launcher's `askroot` module | — |
 | 2 | `type-ui-errors` | the editor's error enums in place of `String` | — |
-| 4 | `type-net-errors` | `NetError`; `net`, `unroot`, `uevent`, `tty` return it; the guard over the processes it started | — |
-| 5 | `retire-die` | `util::die` and `util::or_warn` removed; `process::exit` forbidden outside `main` | all of the above |
-
-Beside them, independent of the waves:
-
-| change | builds | needs |
-|---|---|---|
-| `build-helpers-for-tests` | a test run builds the root helper's binaries it executes; the PTY timeout seen once on 2026-12-10 looked for again | — |
+| 2 | `type-net-errors` | `NetError`; `net`, `unroot`, `uevent`, `tty` return it; the guard over the processes it started | — |
+| 3 | `retire-die` | `util::die` and `util::or_warn` removed; `process::exit` forbidden outside `main` | all of the above |
