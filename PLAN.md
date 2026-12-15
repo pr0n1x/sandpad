@@ -9,4 +9,4 @@ one wave run in parallel. A phase that is finished is cut from this file.
 
 | wave | change | builds | needs |
 |---|---|---|---|
-| — | — | — | — |
+| 1 | `ai-harness-cage` | `--timezone`/`--tz`: the sandbox's own time zone; `--ip-route`: a route of the user's choosing inside, e.g. a WireGuard link as the main route | — |
