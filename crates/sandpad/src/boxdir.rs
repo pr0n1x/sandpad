@@ -43,13 +43,17 @@ pub enum BoxError {
     #[error("cannot remove {path}")]
     Remove { path: PathBuf, source: io::Error },
     #[error("cannot open {path}")]
-    OpenLock { path: PathBuf, source: io::Error },
+    Open { path: PathBuf, source: io::Error },
     #[error("cannot lock {path}")]
     Lock { path: PathBuf, source: io::Error },
     #[error(
         "this box has a system layer, which needs fuse-overlayfs (apt install fuse-overlayfs)"
     )]
     NoFuseOverlayfs,
+    #[error("the box's /etc/localtime or /etc/timezone masks the requested time zone")]
+    ZoneConflict,
+    #[error("the box's /etc/resolv.conf symlink conflicts with the host resolver path")]
+    ResolverConflict,
     #[error("fuse-overlayfs failed to mount {dir}")]
     Mount { dir: PathBuf },
     #[error(
@@ -153,11 +157,40 @@ pub fn has_layer(b: &BoxDir) -> bool {
 }
 
 pub struct Layer {
+    /// The effective /etc, including the box's own resolver file.
+    etc: PathBuf,
     /// bwrap arguments binding the layered views (or the plain ro-binds)
     pub args: Vec<OsString>,
     /// this sandbox's share of the box's layers: held while it runs, and
     /// the last one dropped unmounts them
     pub lock: Option<LayerLock>,
+}
+
+impl Layer {
+    /// A box can replace the host's symlink with a regular file. Only
+    /// follow a symlink when its target is also the host's resolver.
+    pub fn resolver_path(&self) -> Result<PathBuf, BoxError> {
+        let host = Path::new("/etc/resolv.conf");
+        let effective = self.etc.join("resolv.conf");
+        match fs::read_link(&effective) {
+            Ok(link) if fs::read_link(host).is_ok_and(|target| target == link) => {
+                Ok(realpath_m(host))
+            }
+            Ok(_) => Err(BoxError::ResolverConflict),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(host.to_owned())
+            }
+            Err(source) => Err(BoxError::Open {
+                path: effective,
+                source,
+            }),
+        }
+    }
 }
 
 /// Who is on the box's layers: `<box>/.mnt.lock`, locked by byte range.
@@ -179,6 +212,7 @@ pub struct Layer {
 pub struct LayerLock {
     file: fs::File,
     mnt: PathBuf,
+    private_etc: Option<PathBuf>,
 }
 
 /// the lock's bytes
@@ -196,7 +230,7 @@ impl LayerLock {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|source| BoxError::OpenLock {
+            .map_err(|source| BoxError::Open {
                 path: path.clone(),
                 source,
             })?;
@@ -211,6 +245,7 @@ impl LayerLock {
         Ok(LayerLock {
             file,
             mnt: b.path.join(".mnt"),
+            private_etc: None,
         })
     }
 
@@ -261,6 +296,14 @@ fn set_lock(file: &fs::File, byte: i64, kind: i32, wait: bool) -> io::Result<()>
 
 impl Drop for LayerLock {
     fn drop(&mut self) {
+        if let Some(dir) = self.private_etc.take() {
+            if is_mountpoint(&dir) && !fusermount(&["-u", "-z"], &dir) {
+                warn(format!("cannot unmount {}", dir.display()));
+            }
+            if let Err(error) = fs::remove_dir(&dir) {
+                warn(format!("cannot remove {}: {error}", dir.display()));
+            }
+        }
         // the last one out takes the layers down under the setup lock;
         // closing the file then releases both bytes. The lock says nobody
         // uses the layers, so they go outright; one something out of the
@@ -296,6 +339,7 @@ fn fusermount(opts: &[&str], mnt: &Path) -> bool {
 /// The plain system: host dirs bound read-only, no /var.
 pub fn plain() -> Layer {
     Layer {
+        etc: "/etc".into(),
         args: [
             "--ro-bind",
             "/usr",
@@ -344,11 +388,11 @@ pub fn plain() -> Layer {
 /// reused, not remounted; the last sandbox to leave the box unmounts
 /// (LayerLock), and everything here runs under its setup lock, so the
 /// mounts seen are the mounts there are.
-pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
+pub fn mount_layer(b: &BoxDir, root: bool, timezone: Option<&Path>) -> Result<Layer, BoxError> {
     if !exists("fuse-overlayfs") {
         return Err(BoxError::NoFuseOverlayfs);
     }
-    let lock = LayerLock::acquire(b)?;
+    let mut lock = LayerLock::acquire(b)?;
     // /var only exists in the sandbox with a layer: package managers need it.
     // dpkg's and apt's lock files are root-only on the host, so they can't be
     // copied up to be opened for writing; shadow them with empty box files
@@ -384,6 +428,7 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
     }
     let mode = if root { "root" } else { "user" };
     let mut layer = Layer {
+        etc: "/etc".into(),
         args: Vec::new(),
         lock: None,
     };
@@ -392,7 +437,23 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
         if !dir.is_dir() {
             continue;
         }
-        let mnt = b.path.join(".mnt").join(mode).join(d);
+        // Each override has its own lower directory. Only its sandbox
+        // may see that mount, while writes still go to the box's upper.
+        let zone = timezone.filter(|_| d == "etc");
+        let mnt = if zone.is_some() {
+            let path = tempfile::Builder::new()
+                .prefix("etc-")
+                .tempdir_in(&lock.mnt)
+                .map_err(|source| BoxError::Create {
+                    path: lock.mnt.clone(),
+                    source,
+                })?
+                .keep();
+            lock.private_etc = Some(path.clone());
+            path
+        } else {
+            b.path.join(".mnt").join(mode).join(d)
+        };
         let upper = b.path.join(d);
         let work = b.path.join(".work").join(d);
         for p in [&mnt, &upper, &work] {
@@ -402,8 +463,11 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
             })?;
         }
         if !is_mountpoint(&mnt) {
+            let extra = zone
+                .map(|path| format!("{}:", path.display()))
+                .unwrap_or_default();
             let mut opts = format!(
-                "lowerdir={},upperdir={},workdir={}",
+                "lowerdir={extra}{},upperdir={},workdir={}",
                 dir.display(),
                 upper.display(),
                 work.display()
@@ -416,6 +480,21 @@ pub fn mount_layer(b: &BoxDir, root: bool) -> Result<Layer, BoxError> {
             if !run("fuse-overlayfs", &["-o", &opts, &mnt.to_string_lossy()]) {
                 return Err(BoxError::Mount { dir });
             }
+        }
+        if let Some(zone) = zone {
+            let expected =
+                fs::read_link(zone.join("localtime")).map_err(|source| BoxError::Open {
+                    path: zone.join("localtime"),
+                    source,
+                })?;
+            if !fs::read_link(mnt.join("localtime")).is_ok_and(|target| target == expected)
+                || !fs::symlink_metadata(mnt.join("timezone")).is_ok_and(|meta| meta.is_file())
+            {
+                return Err(BoxError::ZoneConflict);
+            }
+        }
+        if d == "etc" {
+            layer.etc = mnt.clone();
         }
         layer
             .args

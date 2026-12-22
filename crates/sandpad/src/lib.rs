@@ -8,6 +8,7 @@ pub mod cli;
 mod join;
 mod net;
 mod owned;
+mod timezone;
 mod tty;
 mod uevent;
 mod unroot;
@@ -23,7 +24,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
-use util::{home, output, realpath_e, realpath_m, warn, which};
+use util::{home, output, realpath_e, warn, which};
 
 /// How a run fails before the app has a status of its own.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +41,8 @@ pub enum RunError {
     Util(#[from] util::UtilError),
     #[error(transparent)]
     AskRoot(#[from] askroot::RootError),
+    #[error(transparent)]
+    Timezone(#[from] timezone::TimezoneError),
     #[error("no X11 socket at {path}")]
     NoX11Socket { path: PathBuf },
     #[error("app not found: {name}")]
@@ -85,6 +88,9 @@ fn exit_status(code: i32) -> ExitCode {
 pub fn run() -> Result<ExitCode, RunError> {
     let argv: Vec<String> = std::env::args().collect();
     let opts = cli::parse(argv.into_iter().skip(1).collect())?;
+    if let Some(zone) = &opts.timezone {
+        timezone::validate(zone)?;
+    }
     let bound = opts.binds()?;
     let own = opts.own();
     let home = home()?;
@@ -129,21 +135,6 @@ pub fn run() -> Result<ExitCode, RunError> {
     let pipes = (opts.net() || opts.usb() || opts.askroot())
         .then(net::Pipes::new)
         .transpose()?;
-    let mut resolv_args: Vec<OsString> = Vec::new();
-    if let (Some(p), true) = (&pipes, opts.net()) {
-        let resolv = realpath_m(Path::new("/etc/resolv.conf"));
-        let dir = resolv.parent().unwrap_or(Path::new("/")).to_path_buf();
-        resolv_args.extend([
-            "--perms".into(),
-            "0755".into(),
-            "--dir".into(),
-            dir.into(),
-            "--ro-bind-data".into(),
-            p.resolv.read.as_raw_fd().to_string().into(),
-            resolv.into(),
-        ]);
-    }
-
     // -x: the X11 socket and auth cookie; DISPLAY ":1" or "host:1.0" -> "1"
     let mut x11_args: Vec<OsString> = Vec::new();
     if opts.x11() {
@@ -229,12 +220,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     }
 
     let netconf = if opts.net() {
-        Some(net::configure(
-            opts.out_if(),
-            &opts.via_ifs(),
-            opts.ipv6,
-            &opts.listen(),
-        )?)
+        Some(net::configure(&opts, opts.dns_policy()?)?)
     } else {
         None
     };
@@ -379,13 +365,25 @@ pub fn run() -> Result<ExitCode, RunError> {
     // -p root mounts the --root view too: the root service writes the
     // system layer as uid 0, which the plain view's bookkeeping would deny
     let root_view = opts.root || opts.askroot();
-    let layer = if boxdir::has_layer(&bx) || root_view {
-        boxdir::mount_layer(&bx, root_view)?
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or(RunError::NoRuntimeDir)?);
+    let timezone = opts
+        .timezone
+        .as_deref()
+        .map(|zone| timezone::prepare(&runtime, zone))
+        .transpose()?;
+    let layered = boxdir::has_layer(&bx) || root_view;
+    let mut layer = if layered {
+        boxdir::mount_layer(
+            &bx,
+            root_view,
+            timezone.as_ref().map(tempfile::TempDir::path),
+        )?
     } else {
         boxdir::plain()
     };
     let mut cleanup = Cleanup {
-        layer: layer.lock,
+        layer: layer.lock.take(),
+        timezone,
         ro_file_mountpoint: Vec::new(),
         files: Vec::new(),
     };
@@ -424,7 +422,6 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
     }
 
-    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or(RunError::NoRuntimeDir)?);
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
     let h = |rel: &str| home.join(rel).into_os_string();
 
@@ -437,6 +434,11 @@ pub fn run() -> Result<ExitCode, RunError> {
     }
     push(&mut args, &["--hostname", "sandpad"]);
     args.extend(layer.args.iter().cloned());
+    // Keep the memory binds open until bwrap starts.
+    let mut data_fds: Vec<OwnedFd> = Vec::new();
+    if let (Some(zone), Some(dir)) = (&opts.timezone, &cleanup.timezone) {
+        data_fds.push(timezone::install(&mut args, dir, zone, layered)?);
+    }
     push(
         &mut args,
         &[
@@ -455,7 +457,20 @@ pub fn run() -> Result<ExitCode, RunError> {
         ],
     );
     args.extend(snap_args);
-    args.extend(resolv_args);
+    if let (Some(p), true) = (&pipes, opts.net()) {
+        let resolv = layer.resolver_path()?;
+        let dir = resolv.parent().unwrap_or(Path::new("/")).to_path_buf();
+        args.extend([
+            "--perms".into(),
+            "0755".into(),
+            "--dir".into(),
+            dir.into(),
+            "--ro-bind-data".into(),
+            p.resolv.read.as_raw_fd().to_string().into(),
+            resolv.into(),
+        ]);
+    }
+
     push(&mut args, &["--proc", "/proc"]);
     if opts.usb() {
         args.extend(usb_args);
@@ -507,9 +522,6 @@ pub fn run() -> Result<ExitCode, RunError> {
     }
     args.extend(bind_args);
     args.extend(app_bind_args);
-    // files bwrap gets from memory (--ro-bind-data), their descriptors
-    // kept open until it has started
-    let mut data_fds: Vec<OwnedFd> = Vec::new();
     // root's files that their readers insist on being root's or the
     // caller's (ssh's included configs, and what --own names), as copies
     // of the caller's: here the host's root is nobody. After every bind,
@@ -666,6 +678,10 @@ pub fn run() -> Result<ExitCode, RunError> {
             flag(true, &format!("-n={via}"));
         }
         flag(opts.ipv6, "-6");
+        for (name, value) in opts.sandbox_options() {
+            flag(true, &format!("{name} {value}"));
+        }
+        flag(opts.no_map_gw, "--no-map-gw");
         flag(opts.x11(), "-x");
         flag(opts.camera(), "-p camera");
         flag(opts.usb(), "-p usb");
@@ -932,17 +948,28 @@ fn bind_destinations(args: &[OsString]) -> Vec<PathBuf> {
 /// its own (the -p root socket).
 struct Cleanup {
     layer: Option<boxdir::LayerLock>,
+    timezone: Option<tempfile::TempDir>,
     ro_file_mountpoint: Vec<PathBuf>,
     files: Vec<PathBuf>,
 }
+
 impl Cleanup {
     fn is_empty(&self) -> bool {
-        self.layer.is_none() && self.ro_file_mountpoint.is_empty() && self.files.is_empty()
+        self.layer.is_none()
+            && self.timezone.is_none()
+            && self.ro_file_mountpoint.is_empty()
+            && self.files.is_empty()
     }
 }
+
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.layer.take();
+        if let Some(dir) = self.timezone.take() {
+            if let Err(error) = dir.close() {
+                warn(format!("cannot remove time zone directory: {error}"));
+            }
+        }
         let removed = |path: &Path, done: std::io::Result<()>| {
             if let Err(error) = util::absent_ok(done) {
                 util::warn(format!("cannot remove {}: {error}", path.display()));

@@ -342,6 +342,14 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_settings_round_trip() {
+        let launch = Launch::parse("sandpad --tz US/Eastern -n=tun0 -n=eth0 -6 --ip-route 10.1.0.1 --ip6-route fe80::1 --dns 10.1.0.53,fd00::53 --no-map-gw app %U").unwrap();
+        let saved = Launch::parse(&launch.to_exec()).unwrap();
+        assert_eq!(saved.opts, launch.opts);
+        assert_eq!(saved.args, launch.args);
+    }
+
+    #[test]
     fn chrome_launcher() {
         let exec = "env CHROME_DESKTOP=google-chrome-runet.desktop sandpad -b runet -n=enp39s0 -x -p camera /opt/google/chrome/google-chrome --no-sandbox --class=google-chrome-runet %U";
         let l = Launch::parse(exec).expect("parses");

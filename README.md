@@ -38,6 +38,11 @@ all work), then in `/usr/libexec/sandpad/` (or the dir given as
 puts `sandpad` alone in a bin dir) and `/usr/local/libexec/sandpad/`, then
 on `PATH`. Nothing else needs them.
 
+The desktop launcher editor (`sandpad-ui`) exposes the time zone, DNS
+and gateway settings in Sandbox. Select a named interface to set its
+default gateways and enable IPv6 to edit the IPv6 gateway. Blank fields
+inherit the corresponding settings.
+
 ## What it does
 
 `sandpad` launches the app with:
@@ -118,7 +123,7 @@ on `PATH`. Nothing else needs them.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
 sandpad [-b NAME|DIR] --reset-system
 ```
 
@@ -149,7 +154,8 @@ Use `--` before the app if its name starts with `-`.
   then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
   for one set of options: a run with the same ID but other options that
   shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--own`,
-  `--root`, `--snap`)
+  `--root`, `--snap`, `--timezone`, `--dns`, `--ip-route`, `--ip6-route`,
+  `--no-map-gw`)
   doesn't join and doesn't start — it exits with status 1, listing the
   options only the running sandbox has and the ones only the new run has.
 - `-Z`, `--daemon` — keep the sandbox until its *last* command exits. A sandbox
@@ -192,6 +198,14 @@ Use `--` before the app if its name starts with `-`.
   `docker run -w`); if repeated, the app starts in the last one.
 - `-r DIR`, `--ro-bind DIR` — like `-w`, but read-only; repeatable.
 - `-c DIR`, `--chdir DIR` — start the app in DIR, overriding `-W`'s chdir.
+- `--timezone ZONE`, `--tz ZONE` — set the time zone for this run, for
+  example `sandpad --tz Europe/Berlin date`. Use an installed zoneinfo
+  name or alias. An unknown zone stops startup. The exact spelling
+  appears in `TZ`, `/etc/timezone` and the `/etc/localtime` symlink and
+  counts when matching sandboxes. Omitting the option inherits the host
+  setting. An override needs bubblewrap with read-only overlay support.
+  If a saved box file hides the selected link or its mountpoint, sandpad
+  reports the conflict and leaves the saved files intact.
 - `-b NAME|DIR`, `--box NAME|DIR` — the box to use (created if missing): a
   bare NAME means `~/sandpad/NAME`, anything containing a slash is taken
   as a directory. Without it the app uses the shared box
@@ -202,8 +216,7 @@ Use `--` before the app if its name starts with `-`.
   TCP/UDP through unprivileged host sockets; the app is held on bwrap's
   `--block-fd` until the network is configured. Because pasta only joins an
   existing namespace instead of creating one, it needs no AppArmor userns
-  profile of its own. DNS goes through pasta's `--dns-forward` to the host's
-  real resolver, so systemd-resolved and VPN/split-DNS setups keep working.
+  profile of its own.
   With `-n` the sandbox userns maps the real uid to root — pasta's
   self-hardening only lets it gain the needed capabilities there when its uid
   maps to root. The app itself still runs under the real uid: it is nested
@@ -212,39 +225,57 @@ Use `--` before the app if its name starts with `-`.
   Ubuntu's userns restriction strips the sandboxed app of the capabilities
   needed to write its own uid map, so sandpad writes the map from outside,
   from the parent (sandpad) userns — joining one isn't gated, only creating.
-  Requires the `passt` package. TCP/UDP (curl, browsers) work out
-  of the box; `ping` replies additionally need unprivileged ping sockets
+  Requires `passt` and `iproute2`. Custom gateway mapping needs pasta's
+  `--map-host-loopback` and DNS on a mapped gateway needs `--dns-host`.
+  TCP and UDP work out of the box. `ping` also needs unprivileged ping sockets
   enabled on the host — see the ICMP note in Notes below.
 
-  The optional IFACE (must be attached: `-n=enp39s0` or `--net=enp39s0`)
-  mirrors that interface inside the sandbox (pasta `-i`) and pins pasta's
-  host sockets to it (`--outbound-if4`, via `SO_BINDTODEVICE`). Bound sockets
-  bypass policy routing, so sandbox traffic goes straight out of IFACE even
-  when a WireGuard tunnel with `AllowedIPs 0.0.0.0/0` owns the host's default
-  route — the sandbox gets the physical uplink while the host stays on the
-  VPN. DNS is then forwarded to IFACE's own upstream servers (those
-  `resolvectl dns IFACE` lists), since pinned sockets can't reach the host's
-  loopback resolver.
+  The optional IFACE must be attached to the option (`-n=enp39s0` or
+  `--net=enp39s0`). Sandpad mirrors the interface and binds pasta's
+  outbound sockets to it. Repeat `-n=IFACE` to reach other subnets.
+  For example, `-n=enp39s0 -n=tun0` uses the physical uplink for the
+  default route and keeps the tunnel's more specific routes. Each link
+  has its own pinned pasta. Only the first gets default routes, system
+  DNS and port forwarding. A bare `-n` alongside named links adds nothing.
+  Missing interfaces stop startup. Restart the sandbox after changing
+  routes or DNS on the host.
 
-  `-n=IFACE` can be repeated: the first interface stays the pinned one and
-  owns the default route, every further one adds only its own routes.
-  `-n=enp39s0 -n=tun0` leaves through the physical uplink while the subnets a
-  VPN routes through `tun0` stay reachable — the host's routing, minus the
-  tunnel that owns its default route. Each further interface gets a pasta of
-  its own, which mirrors the interface with the routes the host's main table
-  has through it; its default route is removed inside. That pasta is not
-  pinned: its traffic follows the host's routing, which for those routes
-  leads through the interface anyway. Being unpinned it can reach the host's
-  resolver, so with a further interface DNS goes to systemd-resolved through
-  the first of them, split DNS included (a VPN's domains are answered by its
-  servers); the resolver's own upstream queries follow host routing, so
-  lookups of public names still leave through the host's default route.
-  Search domains are not carried over. Port forwarding (`-l`, and the host's
-  `127.0.0.1` seen from inside) stays with the first interface's pasta.
-  Order matters, and so do the interfaces at launch: a missing one fails the
-  run, and routes are copied once — after a VPN reconnects with different
-  routes the sandbox has to be restarted. A bare `-n` next to `-n=IFACE`
-  changes nothing.
+- `--ip-route GATEWAY` sets the IPv4 default route on the first named
+  interface. `--ip6-route GATEWAY` does the same for IPv6 and requires
+  `-6`. Give just the gateway address. It can be outside the interface's
+  subnet, even with a /32 or /128 tunnel address. Omit either option to
+  keep the inherited routes for that family, including a missing default.
+  If a requested route fails, the app never starts. Host routes and
+  policy rules stay unchanged.
+
+  For example, with an active tunnel configured with `Table = off`:
+
+  ```sh
+  sandpad -n=tun0 --ip-route 192.0.2.1 --dns 10.0.0.53 --no-map-gw -l none sh
+  ```
+
+  Substitute your gateway and DNS server. If traffic stalls, check that
+  the tunnel peer's `AllowedIPs` covers the destinations, including DNS.
+- `--dns inherit` (the default) uses the host resolver with plain `-n`.
+  With `-n=IFACE` it uses the first interface's servers from
+  `resolvectl dns IFACE`, consulting `nmcli` for that interface if the
+  first lookup returns no addresses. With no usable server sandpad warns
+  and starts with system DNS disabled.
+- `--dns ADDR[,ADDR...]` supplies only the listed servers in order.
+  IPv6 servers require `-6`. With a named link both inherited and explicit
+  servers use that link alone. A more specific route on a secondary link
+  cannot divert those queries. The route to each server also applies to
+  other traffic to that address. There is no host resolver fallback or
+  inherited search list. If the box has its own regular `/etc/resolv.conf`,
+  sandpad covers it for the run. A symlink pointing somewhere other than
+  the host's resolver path stops startup.
+- `--dns none` disables system DNS quietly. Apps can still use their own
+  resolvers. All DNS options require networking.
+- `--no-map-gw` with networking disables pasta's translation of the gateway
+  address to host loopback. The gateway still routes traffic. This works
+  with inherited and custom routes. Even with translation enabled, binding
+  sockets to a named link can prevent reaching loopback. Other ways to reach host services,
+  including pasta's port forwards, are independent.
 - `-6`, `--ipv6` — with `-n`, also enable IPv6 in the sandbox network; the
   default is IPv4-only (pasta `-4`). On hosts with IPv6 disabled, pasta then
   prints `No routable interface for IPv6` and falls back to IPv4.

@@ -299,3 +299,84 @@
   before sandpad has a general mechanism for profiles.
 - **Consequences:** The launcher and editor expose the individual options.
   Any future profile mechanism can address presets separately.
+
+## D20 (2026-12-22) — Validate network settings together and match them on joins
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How should options that depend on the selected network interact?
+- **Decision:** Require a named primary for gateways, networking for DNS
+  and gateway mapping, and IPv6 activation for IPv6 resolver addresses.
+  Match explicit policy on joins, equating omitted DNS with inherit.
+- **Alternatives:** Silently ignoring options when disconnected could
+  leave a launcher with settings that never take effect.
+- **Consequences:** Share validation and argument formatting with the editor.
+  Keep DNS addresses in the order supplied.
+
+## D21 (2026-12-22) — Route selected resolvers on the primary link
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How can DNS use several upstreams through a pinned interface?
+- **Decision:** Give the resolver the selected addresses and install
+  host-specific routes in the sandbox when needed to keep them on the
+  primary link. Reserve host DNS forwarding for plain inherited networking.
+- **Alternatives:** A single forwarder per family cannot express ordered
+  failover within a family. A secondary link's subnet may win over the
+  default route if DNS relies solely on that default.
+- **Consequences:** A dedicated route affects other traffic to that same
+  address. Test the effective route and the resolver contents together.
+
+## D22 (2026-12-22) — Provide a private view of the time zone files
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How can the link and file be supplied when /etc is read-only?
+- **Decision:** Layer a private directory containing the link and a file
+  mountpoint over the selected /etc, then bind the name from memory.
+- **Alternatives:** Following an existing symlink to its target can shadow
+  another zone. Copying /etc would expose a stale snapshot of system files.
+- **Consequences:** Test bubblewrap overlay support, cleanup and box layers.
+
+## D23 (2026-12-22) — Separate gateway DNS from loopback translation
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How can DNS use a server that also names the mapped gateway?
+- **Decision:** For that server only, publish a private DNS alias of the
+  same family and set pasta's DNS target to the selected server. Keep
+  server order and avoid alias collisions with the other servers.
+- **Alternatives:** Direct port 53 traffic to the mapped address went to
+  loopback in a pasta trace. Turning mapping off would change other ports.
+- **Consequences:** This case needs pasta with `--dns-host`. The bridge
+  probe showed the host socket bound to the selected device and targeting
+  the gateway. A pinned socket may be unable to connect to loopback even
+  when a non-DNS connection is translated.
+
+## D24 (2026-12-22) — Bootstrap IPv6 on tunnels without a link-local address
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How can pasta start IPv6 on a global-only tunnel?
+- **Decision:** Give pasta a temporary link-local router and disable its
+  router advertisements. Replace the temporary default before release
+  with the requested default or the link's inherited defaults, if any.
+- **Alternatives:** On the test tunnel pasta rejected the outbound IPv6
+  pin without a link-local router. Dropping the pin could leak traffic.
+- **Consequences:** The tunnel retains its /128. Its host routes and
+  policy rules are read only.
+
+## D25 (2026-12-22) — Check the effective files of a layered box
+
+- **Status:** accepted
+- **Decided by:** agent (assumption; confirm at review)
+- **Question:** How should per-run settings interact with a writable /etc?
+- **Decision:** Use a private fuse-overlayfs mount with the box's writable
+  upper for a time zone override. Stop if that upper masks the private link
+  or file mountpoint. Cover a saved regular resolver file for the run and
+  stop on a conflicting resolver symlink.
+- **Alternatives:** A read-only /etc would prevent persistent package
+  changes. Replacing saved entries could alter other runs. Trusting the
+  host layout gave inconsistent time zone files in a scratch box.
+- **Consequences:** Existing files survive. A conflicting box needs a
+  different layout or a separate box to use the affected option.

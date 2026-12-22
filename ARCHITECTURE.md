@@ -76,6 +76,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/owned.rs           root's files a reader wants owned by root or you (ssh, --own), as your copies
   src/askroot.rs         -p root, host side: socket, bwrap arguments, the root runner
   src/uevent.rs          -p usb: relaying udev events into the sandbox
+  src/timezone.rs        zoneinfo validation and private time zone files
   src/tty.rs             -i: handing the terminal's foreground group to the command
   src/util.rs            paths, mounts, xattrs, running tools, memfd binds, process names
   keeper.c               embedded: what a -Z sandbox runs in the app's place
@@ -437,6 +438,18 @@ and approved-root commands), and by the embedded `ttyexec` where bwrap does
 the exec. `tty::Terminal` on the host remembers the previous foreground
 group and restores it afterwards.
 
+## Time zone
+
+With `--tz`, sandpad validates the named zoneinfo file and keeps the
+supplied identifier in the shape and the `TZ` environment edit. A
+private directory under `XDG_RUNTIME_DIR` contributes an absolute
+`localtime` symlink and a `timezone` mountpoint to a read-only overlay
+of the host's `/etc`. A layered box uses a private fuse-overlayfs mount
+with the same extra directory above the host and below the box's writable
+upper. If the effective link or mountpoint is masked, setup stops.
+The zone name comes from a memfd. Cleanup owns
+the directory through startup and teardown, including a daemon run.
+
 ## Network (`-n`)
 
 `net::run` starts bwrap held on a pipe (`--block-fd`) and reads its first
@@ -455,8 +468,31 @@ the app has not started yet:
 4. the block pipe is released and the app starts;
 5. the app's uid map is written (`unroot.rs`).
 
-`resolv.conf` inside is a file handed to bwrap from a pipe, naming pasta's
-DNS forwarder.
+Each named interface has its own pasta, with `--outbound-if4` and,
+when available under `-6`, `--outbound-if6`. The first owns port forwards.
+All instances receive `--no-map-gw` when requested. Otherwise a custom
+gateway is the corresponding `--map-host-loopback` address.
+
+Before releasing the block pipe, sandpad runs `ip` via `nsenter` in the
+sandbox user and network namespaces. It removes secondary defaults and
+replaces requested primary defaults with `via GATEWAY dev IFACE onlink`.
+The interface address and prefix are unchanged. A tunnel with a global
+IPv6 address alone needs a temporary link-local router for pasta. Its
+temporary default is removed before the app starts. Router advertisements
+are disabled where they could reintroduce a removed default. An error
+installing routes aborts startup.
+
+The resolver pipe supplies a read-only `resolv.conf` at the target of
+the host's resolver symlink or at the effective regular file in a layered
+box. A different symlink in the box aborts startup. Plain `-n` with inherited DNS uses pasta's
+host forwarder. For a named link, inheritance reads the first link's
+`resolvectl dns` addresses, then `nmcli` if there were none. A missing
+usable server or `--dns none` gives an empty file. Explicit and discovered
+servers appear in order. When a server is also a mapped gateway, the
+file names a separate pasta DNS alias targeting that server, keeping
+port 53 away from the loopback mapping. With secondary links, host routes
+to the resolver addresses inside the sandbox keep DNS on the primary.
+These options participate in the sandbox shape before joining.
 
 What keeps the sandbox from starting is a `NetError`: a pipe that cannot
 be made, an `-n=IFACE` that does not exist, a bwrap that cannot be run or
@@ -646,7 +682,8 @@ configuration of its own:
 A failure is a value here too: `desktop` returns `DesktopError`, `icon`
 `IconError`, `run` its own `RunError` (of a test launch, not the
 launcher library's), and saving a draft `SaveError`, which holds the
-draft's own checks and takes `DesktopError` and `IconError` with
+draft's own checks and takes `CliError` from network validation,
+`DesktopError` and `IconError` with
 `#[from]`. The window
 shows each in a notification as one line, the error and its causes
 joined with `: `. A command line the editor cannot start with is a

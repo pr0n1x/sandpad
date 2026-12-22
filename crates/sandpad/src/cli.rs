@@ -3,6 +3,7 @@
 
 use crate::util::{absolute, realpath_e, realpath_m};
 use clap::{error::ErrorKind, CommandFactory, FromArgMatches, Parser};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -168,6 +169,26 @@ takes the next argument."
     /// With -n: also enable IPv6 (default: IPv4 only)
     #[arg(short = '6', long)]
     pub ipv6: bool,
+
+    /// Time zone, e.g. Europe/Berlin
+    #[arg(long, visible_alias = "tz", value_name = "ZONE")]
+    pub timezone: Option<String>,
+
+    /// IPv4 default gateway on the first -n=IFACE
+    #[arg(long, value_name = "GATEWAY")]
+    pub ip_route: Option<String>,
+
+    /// IPv6 default gateway on the first -n=IFACE (-6)
+    #[arg(long, value_name = "GATEWAY")]
+    pub ip6_route: Option<String>,
+
+    /// With -n: inherit, none or comma-separated IPs
+    #[arg(long, value_name = "MODE")]
+    pub dns: Option<String>,
+
+    /// With -n: disable gateway to host loopback mapping
+    #[arg(long)]
+    pub no_map_gw: bool,
 
     /// With -n: ports to forward: auto, none or PORTS
     #[arg(
@@ -365,7 +386,83 @@ pub struct BindArg {
     pub dir: String,
 }
 
+/// How the sandbox selects upstream resolvers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Dns {
+    Inherit,
+    None,
+    Servers(Vec<IpAddr>),
+}
+
+/// The name of the default policy on the command line.
+const INHERIT: &str = "inherit";
+
 impl Cli {
+    pub(crate) fn dns_policy(&self) -> Result<Dns, CliError> {
+        match self.dns.as_deref().unwrap_or(INHERIT) {
+            INHERIT => Ok(Dns::Inherit),
+            "none" => Ok(Dns::None),
+            list => {
+                let mut servers = Vec::new();
+                for address in list.split(',') {
+                    let ip = address.parse::<IpAddr>().map_err(|_| CliError::conflict(
+                        &format!("--dns: invalid server '{address}' (expected inherit, none or IP addresses)")
+                    ))?;
+                    if ip.is_ipv6() && !self.ipv6 {
+                        return Err(CliError::conflict("--dns with an IPv6 server needs -6"));
+                    }
+                    servers.push(ip);
+                }
+                Ok(Dns::Servers(servers))
+            }
+        }
+    }
+
+    /// Check the draft as well as a parsed command before using network options.
+    pub fn validate_network(&self) -> Result<(), CliError> {
+        if self.ip6_route.is_some() && !self.ipv6 {
+            return Err(CliError::conflict("--ip6-route needs -6"));
+        }
+        if (self.ip_route.is_some() || self.ip6_route.is_some()) && self.out_if().is_none() {
+            return Err(CliError::conflict(
+                "--ip-route and --ip6-route need -n=IFACE",
+            ));
+        }
+        if let Some(ip) = &self.ip_route {
+            if ip.parse::<Ipv4Addr>().is_err() {
+                return Err(CliError::conflict(&format!(
+                    "--ip-route: invalid IPv4 gateway '{ip}'"
+                )));
+            }
+        }
+        if let Some(ip) = &self.ip6_route {
+            if ip.parse::<Ipv6Addr>().is_err() {
+                return Err(CliError::conflict(&format!(
+                    "--ip6-route: invalid IPv6 gateway '{ip}'"
+                )));
+            }
+        }
+        if !self.net() && (self.no_map_gw || self.dns.is_some()) {
+            return Err(CliError::conflict("--dns and --no-map-gw need -n"));
+        }
+        self.dns_policy()?;
+        Ok(())
+    }
+
+    pub(crate) fn sandbox_options(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("--timezone", self.timezone.as_deref()),
+            ("--ip-route", self.ip_route.as_deref()),
+            ("--ip6-route", self.ip6_route.as_deref()),
+            (
+                "--dns",
+                self.dns.as_deref().filter(|value| *value != INHERIT),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+    }
+
     /// -i, --detach, or neither
     pub fn joining(&self) -> Joining {
         if self.interactive {
@@ -519,6 +616,12 @@ impl Cli {
         if self.ipv6 {
             a.push("-6".into());
         }
+        for (name, value) in self.sandbox_options() {
+            a.extend([name.into(), value.into()]);
+        }
+        if self.no_map_gw {
+            a.push("--no-map-gw".into());
+        }
         for spec in &self.listen_specs {
             a.extend(["-l".into(), spec.to_string()]);
         }
@@ -611,6 +714,7 @@ pub fn parse(args: Vec<String>) -> Result<Cli, CliError> {
         .try_get_matches_from(std::iter::once("sandpad".to_string()).chain(args))
         .map_err(CliError::Arguments)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(CliError::Arguments)?;
+    cli.validate_network()?;
     if cli.interactive && cli.detach {
         return Err(CliError::conflict(
             "--detach leaves the app no terminal: not with -i",
@@ -692,6 +796,43 @@ mod tests {
     }
 
     use crate::util::scratch;
+
+    #[test]
+    fn sandbox_settings_round_trip() {
+        let options = parse_ok(&[
+            "--tz",
+            "US/Eastern",
+            "-n=tun0",
+            "-6",
+            "--ip-route",
+            "10.1.1.1",
+            "--ip6-route",
+            "fd00::1",
+            "--dns",
+            "1.1.1.1,fd00::2",
+            "--no-map-gw",
+            "app",
+        ]);
+        let mut args = options.to_args();
+        args.push("app".into());
+        assert_eq!(parse(args).unwrap(), options);
+        assert_eq!(
+            parse_ok(&["-n", "--dns", "inherit", "app"]).to_args(),
+            ["-n"]
+        );
+        for invalid in [
+            &["--dns", "none", "app"][..],
+            &["-n", "--dns", "1.1.1.1,", "app"],
+            &["-n", "--dns", "::1", "app"],
+            &["--no-map-gw", "app"],
+            &["-n", "--ip-route", "1.1.1.1", "app"],
+            &["-n=wg", "--ip6-route", "fd00::1", "app"],
+            &["-n=wg", "--ip-route", "::1", "app"],
+            &["-n=wg", "-6", "--ip6-route", "10.9.0.1", "app"],
+        ] {
+            assert_eq!(parse_err(invalid).exit_status_code(), 2);
+        }
+    }
 
     #[test]
     fn options_and_app() {

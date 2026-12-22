@@ -1834,3 +1834,287 @@ fn interactive_network_shell_preserves_status() {
     pty.send("exit 5\n");
     pty.finish(5);
 }
+
+#[test]
+fn timezone_rejects_non_zones_before_start() {
+    let s = Scratch::new("tz-invalid");
+    for zone in [
+        "Europe/Invalid",
+        "../zoneinfo/UTC",
+        "/etc/localtime",
+        "zone.tab",
+        "+03:00",
+        "UTC0",
+    ] {
+        let o = s.sh(&["--tz", zone], "echo started");
+        assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+        assert!(stderr(&o).contains(zone));
+        assert!(o.stdout.is_empty());
+    }
+}
+
+#[test]
+fn timezone_is_private_and_part_of_join_identity() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(Path::new("/usr/share/zoneinfo/UTC").exists(), "no UTC");
+    let s = Scratch::new("tz-join");
+    let script = "echo \"$TZ\"; cat /etc/timezone; readlink /etc/localtime";
+    let view = ["UTC", "UTC", "/usr/share/zoneinfo/UTC"];
+    let mut owner = hold(
+        &s,
+        &["--tz", "UTC", "-z", "tz"],
+        "touch /tmp/marker; echo ready; exec sleep 30",
+    );
+    let same = s.sh(
+        &["--timezone", "UTC", "-z", "tz"],
+        &format!("test -e /tmp/marker || exit 1; {script}"),
+    );
+    let other = s.sh(&["--tz", "Etc/UTC", "-z", "tz"], "echo started");
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, GONE_TIMEOUT);
+    assert_eq!(lines(&same), view);
+    assert_eq!(other.status.code(), Some(1));
+    assert!(stderr(&other).contains("Etc/UTC"));
+    assert!(other.stdout.is_empty());
+    let plain = s.sh(&["--tz", "UTC"], script);
+    assert_eq!(lines(&plain), view);
+    assert!(!s.box_dir().join("etc/timezone").exists());
+}
+
+#[test]
+fn timezone_keeps_layer_writes_private_to_the_box() {
+    require!(
+        bwrap_works() && have("fuse-overlayfs"),
+        "layers unavailable"
+    );
+    let s = Scratch::new("tz-layer");
+    let output = s.sh(
+        &["--root", "--tz", "UTC"],
+        "echo saved >/etc/sandpad-zone-test && readlink /etc/localtime && cat /etc/timezone",
+    );
+    assert_eq!(lines(&output), ["/usr/share/zoneinfo/UTC", "UTC"]);
+    assert_eq!(
+        fs::read_to_string(s.box_dir().join("etc/sandpad-zone-test")).unwrap(),
+        "saved\n"
+    );
+    assert!(!s.box_dir().join("etc/timezone").exists());
+    assert_eq!(mounts_under(&s.box_dir().join(".mnt")), 0);
+    let link = s.box_dir().join("etc/localtime");
+    std::os::unix::fs::symlink("/usr/share/zoneinfo/Etc/UTC", &link).unwrap();
+    let conflict = s.sh(&["--root", "--tz", "UTC"], "echo started");
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+    assert!(stderr(&conflict).contains("masks the requested time zone"));
+    assert_eq!(
+        fs::read_link(link).unwrap(),
+        Path::new("/usr/share/zoneinfo/Etc/UTC")
+    );
+    assert_eq!(mounts_under(&s.box_dir().join(".mnt")), 0);
+}
+
+/// Use the host's default link and, when available, a second IPv4 subnet.
+/// No packets are sent. The kernel reports the route it would take.
+#[test]
+fn pinned_dns_and_routes() {
+    require!(
+        bwrap_works() && net_works() && have("ip"),
+        "network prerequisites missing"
+    );
+    let routes = lines(
+        &Command::new("ip")
+            .args(["-4", "route", "show", "default"])
+            .output()
+            .unwrap(),
+    );
+    let Some(primary) = routes
+        .iter()
+        .find_map(|line| line.split_once(" dev ")?.1.split_whitespace().next())
+    else {
+        eprintln!("skipped: no IPv4 default");
+        return;
+    };
+    let s = Scratch::new("pinned-dns");
+    for (tool, script) in [
+        ("resolvectl", "echo \"Link 1 ($2): $RESOLVED\""),
+        ("nmcli", "echo \"$NM\""),
+    ] {
+        let path = s.dir.join(tool);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", s.dir.display(), std::env::var("PATH").unwrap());
+    let mut args = vec![
+        format!("-n={primary}"),
+        "-l".into(),
+        "none".into(),
+        "--ip-route".into(),
+        "192.0.2.1".into(),
+        "--no-map-gw".into(),
+    ];
+    let check = |args: &[String], server: &str| {
+        for (policy, resolved, nm, enabled) in [
+            ("inherit", server, "192.0.2.12", true),
+            ("inherit", "", server, true),
+            (server, "192.0.2.12", "", true),
+            ("inherit", "", "", false),
+            ("none", server, server, false),
+        ] {
+            let o = s.sandpad().env("PATH", &path).env("RESOLVED", resolved).env("NM", nm)
+                .arg("-b").arg(s.box_dir()).args(args).args(["--dns", policy, "sh", "-c",
+                    &format!("ip -4 route show default; ip -4 route get {server} | head -1; cat /etc/resolv.conf")])
+                .output().unwrap();
+            let out = lines(&o);
+            assert!(
+                out[0].starts_with(&format!("default via 192.0.2.1 dev {primary}")),
+                "{out:?}"
+            );
+            assert!(out[0].contains("onlink"), "{out:?}");
+            if enabled {
+                assert!(out[1].contains(&format!("dev {primary} ")), "{out:?}");
+                assert_eq!(out[2..], [format!("nameserver {server}")]);
+            } else {
+                assert_eq!(out.len(), 2, "{out:?}");
+            }
+            assert_eq!(
+                stderr(&o).contains(&format!("no DNS server is known for {primary}")),
+                !enabled && policy == "inherit",
+                "{}",
+                stderr(&o)
+            );
+        }
+    };
+    check(&args, "198.51.100.53");
+    let links = lines(
+        &Command::new("ip")
+            .args(["-4", "-o", "address", "show", "scope", "global"])
+            .output()
+            .unwrap(),
+    );
+    for line in links {
+        let mut fields = line.split_whitespace();
+        let name = fields.nth(1).unwrap().split('@').next().unwrap();
+        let (address, prefix) = fields.nth(1).unwrap().split_once('/').unwrap();
+        if name != primary && prefix.parse::<u8>().unwrap() <= 24 {
+            args.push(format!("-n={name}"));
+            let (subnet, host) = address.rsplit_once('.').unwrap();
+            check(
+                &args,
+                &format!("{subnet}.{}", if host == "53" { 54 } else { 53 }),
+            );
+            break;
+        }
+    }
+}
+
+fn default_interface() -> String {
+    fs::read_to_string("/proc/net/route")
+        .unwrap()
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("00000000"))
+        .expect("net_works checked the default route")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_named_sandbox_checks_routes_dns_and_gateway_mapping() {
+    require!(
+        bwrap_works() && net_works() && have("ip"),
+        "network prerequisites missing"
+    );
+    let s = Scratch::new("join-network");
+    let link = format!("-n={}", default_interface());
+    let base = [
+        "-z",
+        "routes",
+        &link,
+        "-l",
+        "none",
+        "--ip-route",
+        "192.0.2.1",
+    ];
+    let mut owner = hold(&s, &base, "touch /tmp/marker; echo ready; exec sleep 30");
+    let mut inherit = base.to_vec();
+    inherit.extend(["--dns", "inherit"]);
+    let joined = s.sh(&inherit, "test -e /tmp/marker && echo joined");
+    let mut changed = base;
+    changed[6] = "192.0.2.2";
+    let route = s.sh(&changed, "echo started");
+    let mut disabled = base.to_vec();
+    disabled.extend(["--dns", "none"]);
+    let dns = s.sh(&disabled, "echo started");
+    let mut unmapped = base.to_vec();
+    unmapped.push("--no-map-gw");
+    let mapping = s.sh(&unmapped, "echo started");
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, GONE_TIMEOUT);
+    assert_eq!(lines(&joined), ["joined"]);
+    for (run, difference) in [
+        (route, "--ip-route 192.0.2.2"),
+        (dns, "--dns none"),
+        (mapping, "--no-map-gw"),
+    ] {
+        assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+        assert!(run.stdout.is_empty());
+        assert!(stderr(&run).contains(difference), "{}", stderr(&run));
+    }
+}
+
+#[test]
+fn failed_route_keeps_the_app_blocked() {
+    require!(
+        bwrap_works() && net_works(),
+        "network prerequisites missing"
+    );
+    let s = Scratch::new("route-fails");
+    let iface = default_interface();
+    let ip = s.dir.join("ip");
+    fs::write(&ip, "#!/bin/sh\necho 'test route failure' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", s.dir.display(), std::env::var("PATH").unwrap());
+    let o = s
+        .sandpad()
+        .env("PATH", path)
+        .arg("-b")
+        .arg(s.box_dir())
+        .args([
+            &format!("-n={iface}"),
+            "-l",
+            "none",
+            "--ip-route",
+            "192.0.2.1",
+            "--dns",
+            "none",
+            "sh",
+            "-c",
+            "echo started",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(o.stdout.is_empty());
+    assert!(stderr(&o).contains("test route failure"), "{}", stderr(&o));
+}
+
+#[test]
+fn dns_overrides_a_layered_resolver_for_one_run() {
+    require!(
+        bwrap_works() && net_works() && have("fuse-overlayfs"),
+        "network or layers unavailable"
+    );
+    let s = Scratch::new("dns-layer");
+    let resolver = s.box_dir().join("etc/resolv.conf");
+    fs::create_dir_all(resolver.parent().unwrap()).unwrap();
+    fs::write(&resolver, "nameserver 192.0.2.2\n").unwrap();
+    let o = s.sh(
+        &["-n", "-l", "none", "--dns", "none"],
+        "cat /etc/resolv.conf",
+    );
+    assert!(lines(&o).is_empty());
+    assert_eq!(
+        fs::read_to_string(resolver).unwrap(),
+        "nameserver 192.0.2.2\n"
+    );
+}

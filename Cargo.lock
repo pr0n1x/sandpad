@@ -6442,6 +6442,7 @@ dependencies = [
  "eyre",
  "libc",
  "sandpad-askroot",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

@@ -344,6 +344,7 @@ impl SandpadUi {
         if text(&d.program).is_empty() {
             return Err(SaveError::NoCommand);
         }
+        d.opts(cx).validate_network()?;
         let dir = desktop::user_applications_dir();
         let id = text(&d.id);
         // before anything is drawn or written: is the file name free?
