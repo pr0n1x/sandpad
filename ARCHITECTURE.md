@@ -18,6 +18,7 @@ the options do; this file says how.
 - [Network (`-n`)](#network--n)
 - [The box and its system layers](#the-box-and-its-system-layers)
 - [Root on request (`-a root`)](#root-on-request--a-root)
+- [Docker socket (`-a docker`)](#docker-socket--a-docker)
 - [Devices (`-a usb`, `-a camera`)](#devices--a-usb--a-camera)
 - [Embedded helpers](#embedded-helpers)
 - [Files and locks](#files-and-locks)
@@ -77,6 +78,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/unroot.rs          the nested user namespace that gives the app its real uid back
   src/owned.rs           root's files a reader wants owned by root or you (ssh, --own), as your copies
   src/askroot.rs         -a root, host side: socket, bwrap arguments, the root runner
+  src/docker/            -a docker, Unix socket lifecycle, HTTP proxy and bind mapping
   src/uevent.rs          -a usb: relaying udev events into the sandbox
   src/timezone.rs        zoneinfo validation and private time zone files
   src/tty.rs             -i: handing the terminal's foreground group to the command
@@ -154,14 +156,14 @@ process's exit ([How a run fails](#how-a-run-fails)).
      (`exec`, when there is nothing to clean up afterwards) or by spawning
      it and waiting (`net::run` when helpers are needed).
 8. **Clean up** (`Cleanup` and `LayerLock` drop): unmount layers if this was
-   the last sandbox on the box, remove the `-a root` socket and stray
+   the last sandbox on the box, remove helper sockets and stray
    mountpoints.
 
 ## How a run fails
 
 A failure travels up as a value. Each module boundary has one error enum
 — `CliError`, `BoxError` (`boxdir`, `owned`), `JoinError`,
-`NetError` (`net`, `unroot`), `RootError` (`askroot`, around
+`NetError` (`net`, `unroot`), `DockerError` (`docker`), `RootError` (`askroot`, around
 `sandpad-askroot`'s `AskError`), `UtilError` (`util`, and `tty`, which
 has no failure of its own) — and
 a function that can fail returns its module's. `owned` returns `BoxError`
@@ -212,7 +214,7 @@ bwrap
    └─ app
 ```
 
-**A plain run with helpers** (`-n`, `-a usb`, `-a root`, layers, `-i`):
+**A plain run with helpers** (`-n`, `-a usb`, `-a root`, `-a docker`, layers, `-i`):
 
 ```
 sandpad                  waits for bwrap, forwards signals, cleans up
@@ -487,7 +489,7 @@ the app has not started yet:
    routes;
 2. sysctls are written through `nsenter`: `ping_group_range`, and the
    `--snap` namespace limit;
-3. the udev relay and the `-a root` server are started;
+3. the udev relay, Docker proxy and `-a root` server start when requested;
 4. the block pipe is released and the app starts;
 5. the app's uid map is written (`unroot.rs`).
 
@@ -610,6 +612,34 @@ are binaries of their own: their `main` prints one line, the dialog then
 `deny`, and picks the status. The runner's forked child reports for itself
 on the shim's stderr and exits 125 when it cannot get into the sandbox,
 127 when the command cannot start.
+
+## Docker socket (`-a docker`)
+
+The grant and the canonical path of the host Unix socket are part of the
+sandbox shape. The environment edits apply to new and joined commands.
+After the daemon fork the sandbox owner creates a listener in a private
+directory under `XDG_RUNTIME_DIR`. Bubblewrap mounts that listener at
+`/run/docker.sock`. The plain view links `/var/run` to `/run`. A layered
+view uses the system's link.
+
+`net::run` starts the server after the udev fork and before releasing the
+app. One Tokio thread handles concurrent Hyper HTTP/1 connections. Each
+request uses a fresh upstream connection. Dropping the server cancels
+active streams, removes the listener directory and joins the thread.
+
+For container creation the proxy reads up to 4 MiB of JSON and maps
+`HostConfig.Binds` and bind entries in `HostConfig.Mounts`. It resolves
+explicit aliases, then searches the mounts in reverse order. The home
+points to `BoxDir.home`, explicit shares to their real paths. Read-only
+shares force `ro` or `ReadOnly`. Volume driver options can represent extra
+host paths, so the proxy rejects nonempty options on volume and container
+creation. Mapping errors return Docker JSON before opening the upstream
+connection. Other requests and responses stream through, including
+bidirectional streams after an HTTP 101 upgrade.
+
+The grant assumes trusted clients. The daemon opens paths independently
+after validation. Other API operations can affect host resources and
+containers outside this sandbox.
 
 ## Devices (`-a usb`, `-a camera`)
 

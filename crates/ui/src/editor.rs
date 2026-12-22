@@ -176,6 +176,7 @@ pub struct Draft {
     pub camera: bool,
     pub usb: bool,
     pub askroot: bool,
+    pub docker: bool,
     pub root: bool,
     pub snap: bool,
     /// --own paths: no field of their own yet, kept as the launcher has them
@@ -403,6 +404,7 @@ impl Draft {
             camera: false,
             usb: false,
             askroot: false,
+            docker: false,
             root: false,
             snap: false,
             own: Vec::new(),
@@ -485,6 +487,7 @@ impl Draft {
         self.camera = o.camera();
         self.usb = o.usb();
         self.askroot = o.askroot();
+        self.docker = o.docker();
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
@@ -627,6 +630,7 @@ impl Draft {
             (self.camera, Permission::Camera),
             (self.usb, Permission::Usb),
             (self.askroot, Permission::Root),
+            (self.docker, Permission::Docker),
         ]
         .iter()
         .filter_map(|(on, permission)| on.then_some(*permission))
@@ -1328,6 +1332,16 @@ impl Draft {
                             cx,
                             |d, v| d.askroot = v,
                         )),
+                ))
+                .child(row(
+                    "Docker",
+                    check(
+                        "docker",
+                        "Host Docker API  -a docker  (trusted apps only)",
+                        self.docker,
+                        cx,
+                        |d, v| d.docker = v,
+                    ),
                 ))
                 .child(row(
                     "Run as",

@@ -2310,3 +2310,226 @@ fn profile_settings_and_direct_options_share_a_sandbox() {
         .join("from-profile")
         .exists());
 }
+
+/// Bound waits for each HTTP exchange with the stand-in Docker daemon.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn docker_request(
+    listener: &std::os::unix::net::UnixListener,
+) -> BufReader<std::os::unix::net::UnixStream> {
+    let mut poll = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(
+        unsafe { libc::poll(&mut poll, 1, DOCKER_TIMEOUT.as_millis() as i32) },
+        1,
+        "waiting for the Docker proxy"
+    );
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(DOCKER_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(DOCKER_TIMEOUT)).unwrap();
+    BufReader::new(stream)
+}
+
+#[test]
+fn docker_maps_raw_api_requests_and_relays_upgrades() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(have("python3"), "python3 is missing");
+    let s = Scratch::new("docker");
+    let socket = s.path("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let share = s.path("home/share");
+    fs::create_dir(&share).unwrap();
+    let client = r#"
+import http.client, json, os, socket
+assert os.environ["DOCKER_HOST"] == "unix:///run/docker.sock"
+assert "DOCKER_CONTEXT" not in os.environ
+assert os.path.samefile("/run/docker.sock", "/var/run/docker.sock")
+c = http.client.HTTPConnection("localhost")
+c.sock = socket.socket(socket.AF_UNIX)
+c.sock.settimeout(8)
+c.sock.connect("/var/run/docker.sock")
+home = os.environ["HOME"]
+os.mkdir(home + "/project")
+with open(home + "/project/proof", "w") as f:
+    f.write("private")
+def create(path, body, chunked=False):
+    data = json.dumps({"HostConfig":body}).encode()
+    c.request("POST", path, [data] if chunked else data, {"Content-Type":"application/json"}, encode_chunked=chunked)
+    r = c.getresponse()
+    message = r.read()
+    return r.status, message
+status, message = create("/containers/create", {"Binds":["/etc:/test"]})
+assert status == 400 and b"sandpad" in message, (status, message)
+for chunked in (False, True):
+    status, message = create("/v1.51/containers/create?name=example", {
+        "Binds":[home + "/project:/data:rw", "cache:/cache"],
+        "Mounts":[{"Type":"bind","Source":home + "/share","Target":"/share"}]
+    }, chunked)
+    assert status == 201, (status, message)
+c.request("POST", "/v1.51/containers/example/attach", b"", {"Connection":"Upgrade","Upgrade":"tcp"})
+assert c.getresponse().status == 101
+c.sock.sendall(b"stdin")
+assert c.sock.recv(6, socket.MSG_WAITALL) == b"stdout"
+"#;
+    let mut child = s
+        .sandpad()
+        .env("DOCKER_HOST", format!("unix://{socket}"))
+        .env("DOCKER_CONTEXT", "other")
+        .arg("-b")
+        .arg(s.box_dir())
+        .args(["-a", "docker", "-r", &share, "python3", "-c", client])
+        .spawn()
+        .unwrap();
+    for _ in 0..2 {
+        let mut reader = docker_request(&listener);
+        let mut headers = reader
+            .by_ref()
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty());
+        assert_eq!(
+            headers.next().unwrap(),
+            "POST /v1.51/containers/create?name=example HTTP/1.1"
+        );
+        let length = headers
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(str::to_string)
+            })
+            .unwrap();
+        headers.for_each(drop);
+        let mut bytes = vec![0; length.parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let project = s.box_home().join("project");
+        assert_eq!(
+            fs::read_to_string(project.join("proof")).unwrap(),
+            "private"
+        );
+        assert_eq!(
+            body["HostConfig"]["Binds"],
+            serde_json::json!([format!("{}:/data:rw", project.display()), "cache:/cache"])
+        );
+        assert_eq!(
+            body["HostConfig"]["Mounts"][0],
+            serde_json::json!({"Type":"bind","Source":share,"Target":"/share","ReadOnly":true})
+        );
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+    }
+    let mut reader = docker_request(&listener);
+    let mut headers = reader
+        .by_ref()
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|line| !line.is_empty());
+    assert_eq!(
+        headers.next().unwrap(),
+        "POST /v1.51/containers/example/attach HTTP/1.1"
+    );
+    headers.for_each(drop);
+    reader
+        .get_mut()
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+        )
+        .unwrap();
+    let mut input = [0; 5];
+    reader.read_exact(&mut input).unwrap();
+    assert_eq!(&input, b"stdin");
+    reader.get_mut().write_all(b"stdout").unwrap();
+    assert!(wait_for(&mut child, DOCKER_TIMEOUT).success());
+    assert!(!fs::read_dir(s.dir.join("run")).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("sandpad-docker-")));
+    assert!(lines(&s.sh(
+        &[],
+        "test ! -S /run/docker.sock && test ! -S /var/run/docker.sock"
+    ))
+    .is_empty());
+}
+
+#[test]
+fn docker_rejects_remote_endpoints_and_direct_daemon_binds() {
+    let s = Scratch::new("docker-endpoints");
+    let socket = s.path("daemon.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let run = |host: &str, extra: &[&str]| {
+        s.sandpad()
+            .env("DOCKER_HOST", host)
+            .args(["-a", "docker"])
+            .args(extra)
+            .arg("true")
+            .output()
+            .unwrap()
+    };
+    let remote = run("tcp://localhost:2375", &[]);
+    assert!(!remote.status.success());
+    assert!(
+        stderr(&remote).contains("local unix"),
+        "{}",
+        stderr(&remote)
+    );
+    let direct = run(&format!("unix://{socket}"), &["-r", &socket]);
+    assert!(!direct.status.success());
+    assert!(stderr(&direct).contains("directly"), "{}", stderr(&direct));
+}
+
+#[test]
+fn docker_permission_and_daemon_are_part_of_the_sandbox_identity() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("docker-join");
+    let socket = s.path("one");
+    let other = s.path("two");
+    let _first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let _second = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    let command = |path: &str| {
+        let mut command = s.sandpad();
+        command
+            .env("DOCKER_HOST", format!("unix://{path}"))
+            .arg("-b")
+            .arg(s.box_dir())
+            .args(["-z", "studio", "-a", "docker"]);
+        command
+    };
+    let mut owner = command(&socket)
+        .args([
+            "sh",
+            "-c",
+            "touch /tmp/from-owner; echo ready; exec sleep 30",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(owner.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let joined = command(&socket)
+        .args([
+            "sh",
+            "-c",
+            r#"test -f /tmp/from-owner && test -S /run/docker.sock && echo "$DOCKER_HOST""#,
+        ])
+        .output()
+        .unwrap();
+    let different = command(&other).arg("true").output().unwrap();
+    let absent = s.sh(&["-z", "studio"], "true");
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, DOCKER_TIMEOUT);
+    assert_eq!(lines(&joined), ["unix:///run/docker.sock"]);
+    assert!(!different.status.success() && stderr(&different).contains("DOCKER_HOST"));
+    assert!(!absent.status.success() && stderr(&absent).contains("-a docker"));
+}

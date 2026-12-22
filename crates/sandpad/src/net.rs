@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 /// status of its own.
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
+    #[error(transparent)]
+    Docker(#[from] crate::docker::DockerError),
     #[error("pipe")]
     Pipe { source: io::Error },
     #[error("fcntl")]
@@ -140,6 +142,7 @@ pub struct Helpers<'a> {
     pub usb: bool,
     /// -a root: the server for the sudo/pkexec shims inside
     pub askroot: Option<crate::askroot::Host>,
+    pub docker: Option<crate::docker::Proxy>,
     /// Whether the command prefix creates a nested user namespace to map.
     pub unroot: bool,
     /// files bwrap reads from memory at start (--ro-bind-data): the
@@ -674,6 +677,7 @@ pub fn run(
         userns_limit,
         usb,
         askroot,
+        docker,
         unroot,
         data_fds,
         keep,
@@ -766,6 +770,7 @@ pub fn run(
     if usb {
         started.relay = crate::uevent::forward(child_pid);
     }
+    let _docker_exit_on_drop = docker.map(|s| s.start()).transpose()?;
     if let Some(host) = askroot {
         host.start(child_pid);
     }

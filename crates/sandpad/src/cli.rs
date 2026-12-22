@@ -226,7 +226,7 @@ repeatable. SPEC is one of
     )]
     pub x11_flag: bool,
 
-    /// Allow camera, usb, x11, root (e.g. -a=usb,camera)
+    /// Allow camera, usb, x11, root, docker
     #[arg(
         short = 'a',
         long = "allow",
@@ -243,7 +243,9 @@ Known permissions:
   root     sudo, pkexec and su inside ask you, on the host,
            whether the command may run as root in the sandbox (a
            dialog per request); root means the box's own system
-           layer, never the host"
+           layer, never the host
+  docker   Docker API proxy with box bind paths. Trusted apps only,
+           the daemon can control the host"
     )]
     pub permissions: Vec<Permission>,
 
@@ -310,6 +312,7 @@ pub enum Permission {
     X11,
     /// sudo/pkexec shims and the root service, asking the host
     Root,
+    Docker,
 }
 
 /// One -l: `auto` and `none` replace what came before, port specs add up.
@@ -649,6 +652,10 @@ impl Cli {
         self.permits(Permission::Camera)
     }
 
+    pub fn docker(&self) -> bool {
+        self.permits(Permission::Docker)
+    }
+
     pub fn usb(&self) -> bool {
         self.permits(Permission::Usb)
     }
@@ -664,6 +671,7 @@ impl Cli {
             (self.camera(), "camera"),
             (self.usb(), "usb"),
             (self.askroot(), "root"),
+            (self.docker(), "docker"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

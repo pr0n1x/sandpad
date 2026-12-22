@@ -5,6 +5,7 @@
 mod askroot;
 mod boxdir;
 pub mod cli;
+mod docker;
 mod join;
 mod net;
 mod owned;
@@ -32,6 +33,8 @@ use util::{home, output, realpath_e, warn, which};
 pub enum RunError {
     #[error(transparent)]
     Cli(#[from] cli::CliError),
+    #[error(transparent)]
+    Docker(#[from] docker::DockerError),
     #[error(transparent)]
     Profile(#[from] profile::ProfileError),
     #[error(transparent)]
@@ -144,12 +147,12 @@ pub fn run() -> Result<ExitCode, RunError> {
     if opts.root || opts.net() || opts.askroot() {
         push(&mut net_args, &["--uid", "0", "--gid", "0"]);
     }
-    // -n, -a usb and -a root: the pipes bwrap gets (its helpers need the
-    // sandbox's pid), and with -n the sandbox resolv.conf — its contents
+    // Hold bwrap until the host helpers are ready. With -n the sandbox
+    // also gets its resolv.conf — its contents
     // come through one of them — bound at the symlink target (e.g.
     // systemd-resolved's stub under /run), creating its directory; must
     // come after the /etc bind or it gets buried
-    let pipes = (opts.net() || opts.usb() || opts.askroot())
+    let pipes = (opts.net() || opts.usb() || opts.askroot() || opts.docker())
         .then(net::Pipes::new)
         .transpose()?;
     // -x: the X11 socket and auth cookie; DISPLAY ":1" or "host:1.0" -> "1"
@@ -611,6 +614,13 @@ pub fn run() -> Result<ExitCode, RunError> {
     if let Some(sock) = &askroot_socket {
         args.extend(askroot::bwrap_args(sock, &runtime)?);
     }
+    let docker_socket = if opts.docker() {
+        let socket = docker::endpoint(&bound)?;
+        docker::environment(&mut args);
+        Some(socket)
+    } else {
+        None
+    };
     // the host's session bus and session manager are out of reach: point
     // at the sandbox's own bus, drop the manager (its socket is in the host's
     // /tmp; ICE would otherwise complain about a non-local host at startup).
@@ -684,6 +694,10 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.root, "--root");
         flag(snap, "--snap");
         flag(opts.askroot(), "-a root");
+        if let Some(socket) = &docker_socket {
+            flag(true, "-a docker");
+            flag(true, &format!("DOCKER_HOST=unix://{}", socket.display()));
+        }
         flag(
             opts.net(),
             &match opts.out_if() {
@@ -895,6 +909,14 @@ pub fn run() -> Result<ExitCode, RunError> {
         })
         .transpose()?;
 
+    let docker = docker_socket
+        .map(|socket| {
+            docker::Proxy::bind(
+                &runtime, socket, &home, &bx.home, &bound, layered, &mut args,
+            )
+        })
+        .transpose()?;
+
     let code = match pipes {
         None => {
             if cleanup.is_empty() && terminal.is_none() && keep.is_none() {
@@ -936,6 +958,7 @@ pub fn run() -> Result<ExitCode, RunError> {
                 userns_limit: (snap && uid0).then_some(u32::from(!app_wrap.is_empty())),
                 usb: opts.usb(),
                 askroot: askroot_host,
+                docker,
                 unroot: !app_wrap.is_empty(),
                 data_fds,
                 keep,

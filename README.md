@@ -358,6 +358,9 @@ for `-p NAME` and `--save-profile NAME`.
       and re-sends each event inside. libudev accepts them because the
       sender's uid is the app's own.
   - `x11` — same as `-x`.
+  - `docker` — give all processes in the sandbox access to the
+    [Docker API](#docker-access) through a socket proxy that maps bind
+    sources. **Trusted apps only.** A rootful daemon can control the host.
   - `root` — `sudo`, `pkexec` and `su` inside the sandbox ask *you*, on
     the host, whether the command may run as root in the sandbox. Vendor
     tools do their privileged part through `sudo -A ...`, `pkexec ...` or
@@ -424,7 +427,7 @@ for `-p NAME` and `--save-profile NAME`.
 - **The system layer** (no option: a box has one once `usr/`, `etc/`,
   `opt/` or `var/` exist in it, which a `--root` run creates; every start
   of that box then uses it, and `--reset-system` removes it) —
-  `/usr`, `/etc`, `/opt` and `/var` (which is otherwise absent) are mounted
+  `/usr`, `/etc`, `/opt` and `/var` are mounted
   with [fuse-overlayfs](https://github.com/containers/fuse-overlayfs), the
   host dirs as the read-only lower layer and the box's `usr/`, `etc/`,
   `opt/`, `var/` as the writable upper layer. Changes made to the system
@@ -507,6 +510,44 @@ for `-p NAME` and `--save-profile NAME`.
   box; layers a sandbox left mounted by dying without cleaning up are taken
   down on the way. Takes no app: `sandpad -b mybox --reset-system`.
 
+## Docker access
+
+**Only grant `-a docker` to software you trust with your Docker daemon.**
+Any process in the box can issue Docker API calls, including starting
+privileged containers and changing existing containers. A standard rootful
+daemon can give those processes [root access to the host](https://docs.docker.com/engine/security/#docker-daemon-attack-surface).
+Containers run under the host daemon's networking and can outlive the box.
+Sandpad's `-n` and VPN settings apply to the client inside the box.
+
+```sh
+sandpad -b runet -a docker sh -c '
+  mkdir -p "$HOME/project"
+  docker run --rm -v "$HOME/project:/work" alpine ls /work
+'
+```
+
+For `HOME=/home/maximum` the daemon gets
+`/home/maximum/sandpad/runet/home/maximum/project` as the source.
+The target stays `/work`. This works for Docker clients, SDKs and direct
+HTTP requests to the proxy at `/run/docker.sock` or `/var/run/docker.sock`.
+
+- The upstream defaults to `/run/docker.sock`. Set `DOCKER_HOST` to a local
+  `unix:///absolute/path` before launching Sandpad to select another daemon.
+  Inside the box Sandpad points `DOCKER_HOST` at the proxy and clears Docker
+  context and TLS overrides. An explicit bind exposing the selected daemon
+  socket conflicts with the grant.
+- For container creation, `-v` and `--mount type=bind` use absolute box
+  paths under the private home or a `-w`, `-W` or `-r` bind. Binds supplied
+  through a symlink also work by that name. A `-r` source stays read-only.
+  Mount nested shares separately. A parent bind shows its backing directory
+  without the sandbox's mounts over individual children.
+- Unmapped bind sources, `..` and symlinks below a mapped root are rejected.
+  Named volumes belong to the daemon and are shared across boxes. Creation
+  with nonempty volume driver options is rejected. The proxy accepts
+  uncompressed create requests up to 4 MiB.
+- Other API calls pass through. Inspect reports the daemon's host paths.
+  Path translation provides no protection against a malicious Docker client.
+
 ## Profiles
 
 Use `-p NAME` or `--profile NAME` to reuse settings from
@@ -586,7 +627,8 @@ and is killed when the sandbox ends. `-s` starts a separate one as before.
 What has to match is every option that decides what the app would see
 inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
 `-l`, `-x`, `-a`, `--root`, `--snap` (given, or turned on by a snap app).
-The command, `-c`, `-i`, `-d` and the environment don't count. What a sandbox
+With `-a docker` the selected daemon socket must also match. The command,
+`-c`, `-i`, `-d` and other environment settings don't count. What a sandbox
 has because of its app — an app outside every bind bound in by itself
 (see below) — is recorded with it, and a command joins if the sandbox has
 what it needs: a shell joins such an app's sandbox, the app doesn't join
