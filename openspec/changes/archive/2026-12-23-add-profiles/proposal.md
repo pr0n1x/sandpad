@@ -3,7 +3,7 @@
 ## Why
 
 Reusing the network, access and time zone settings from
-[ai-harness-cage](../ai-harness-cage/proposal.md) requires repeating many
+[ai-harness-cage](../2026-12-23-ai-harness-cage/proposal.md) requires repeating many
 arguments. Named profiles let several commands share those settings and
 override individual options for one run.
 
