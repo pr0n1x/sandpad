@@ -445,6 +445,50 @@ fn binds_at_their_real_paths_with_the_symlink_recreated() {
 }
 
 #[test]
+fn relative_script_keeps_its_shared_symlink_as_the_invocation_path() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("script-link");
+    let project = s.home().join("project");
+    let link = project.join("stack/compose");
+    let script = project.join("stack/context/compose");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"$0\"; readlink -f \"$0\"; echo \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("context/compose", &link).unwrap();
+    std::os::unix::fs::symlink(&script, s.home().join("hidden")).unwrap();
+    // Resolving current/.. reaches stack/context. Lexical cleanup alone
+    // would select the different script at the project root.
+    fs::create_dir(project.join("stack/context/sub")).unwrap();
+    std::os::unix::fs::symlink("stack/context/sub", project.join("current")).unwrap();
+    fs::copy(&script, project.join("compose")).unwrap();
+
+    let launch = |name: &str| {
+        let run = s
+            .sandpad()
+            .current_dir(&project)
+            .arg("-b")
+            .arg(s.box_dir())
+            .arg("-W")
+            .arg(&project)
+            .args([name, "--env"])
+            .output()
+            .unwrap();
+        lines(&run)
+    };
+    let target = script.to_str().unwrap();
+    assert_eq!(launch("../hidden"), [target, target, "--env"]);
+    assert_eq!(launch("./current/../compose"), [target, target, "--env"]);
+    assert_eq!(
+        launch("./stack/compose"),
+        [link.to_str().unwrap(), target, "--env"]
+    );
+}
+
+#[test]
 fn an_app_outside_every_bind_is_bound_read_only_by_itself() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     let s = Scratch::new("app-bind");

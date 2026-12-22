@@ -132,8 +132,11 @@ process's exit ([How a run fails](#how-a-run-fails)).
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
    everything after it is the app's own. Apply the selected profile and
    check overrides here. A profile save ends the run at this step.
-2. **Resolve the app** to an absolute path, and note what it implies: an app
-   under `/snap` turns on `--snap` and a direct system Docker launch enables
+2. **Resolve the app** to an absolute path before changing directories.
+   For a relative executable, `app_path` keeps the invocation path when
+   both it and its target are shared by explicit binds and the normalized
+   path still selects that target. Otherwise it uses the real path.
+   An app under `/snap` turns on `--snap` and a direct system Docker launch enables
    `-a docker`. An app outside every bound directory is bound in by itself.
 3. **Resolve the box** and, if it has system layers or root is asked for,
    **mount the layers** on the host (`boxdir::mount_layer`). This takes the

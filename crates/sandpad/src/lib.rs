@@ -242,12 +242,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     let (app, app_args): (Option<PathBuf>, Vec<String>) = match opts.cmd.split_first() {
         Some((name, rest)) => {
             let p = which(name).ok_or_else(|| RunError::AppNotFound { name: name.clone() })?;
-            let p = if p.is_absolute() {
-                p
-            } else {
-                realpath_e(&p).unwrap_or(p)
-            };
-            (Some(p), rest.to_vec())
+            (Some(app_path(p, &bound)), rest.to_vec())
         }
         None => (None, Vec::new()),
     };
@@ -966,6 +961,37 @@ pub fn run() -> Result<ExitCode, RunError> {
     drop(terminal);
     drop(cleanup);
     Ok(exit_status(code))
+}
+
+/// A shared wrapper may locate its project by $0 and its helpers by
+/// the link target. A link hidden by the box home still needs the target.
+fn app_path(path: PathBuf, binds: &[cli::Bind]) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    let Ok(target) = realpath_e(&path) else {
+        return path;
+    };
+    let invoked = util::absolute(&path);
+    let shared = |p: &Path| {
+        binds.iter().any(|bind| {
+            p.starts_with(&bind.real)
+                || bind
+                    .symlink_from
+                    .as_ref()
+                    .is_some_and(|alias| p.starts_with(alias))
+        })
+    };
+    // Lexically removing '..' after a symlink can select another file.
+    if invoked != target
+        && shared(&invoked)
+        && shared(&target)
+        && realpath_e(&invoked).is_ok_and(|real| real == target)
+    {
+        invoked
+    } else {
+        target
+    }
 }
 
 /// Where a list of bwrap bind options mounts things: the destination of

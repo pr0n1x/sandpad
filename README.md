@@ -656,7 +656,13 @@ exited is recognised by its process start time and ignored; one still
 starting is waited for, 5 s at most.
 
 The app name is resolved with `which`, so `sandpad ping` and
-`sandpad /usr/bin/ping` run the same binary. An app that lies outside everything the sandbox shows — not under the
+`sandpad /usr/bin/ping` run the same binary. When a relative executable
+symlink and its target are both shared through `-w`, `-W` or `-r`, Sandpad
+runs the link by its absolute path. For example, with
+`sandpad -W "$PWD" ./stack/compose --env` the script can use `$0` to find
+the project and `readlink -f "$0"` to find its helpers.
+
+An app that lies outside everything the sandbox shows — not under the
 system dirs, `/snap` or a `-w`/`-W`/`-r` bind, typically a binary built
 under the real home, which the box home hides — is bound into the sandbox
 by itself, read-only, at its own path, and leaves no trace in the box. Only
