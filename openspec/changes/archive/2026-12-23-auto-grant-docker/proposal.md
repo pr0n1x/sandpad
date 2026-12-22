@@ -3,7 +3,7 @@
 ## Why
 
 Direct Docker invocations currently require repeating the grant from
-[add-docker-access](../add-docker-access/proposal.md) on every run.
+[add-docker-access](../2026-12-23-add-docker-access/proposal.md) on every run.
 
 ## What Changes
 

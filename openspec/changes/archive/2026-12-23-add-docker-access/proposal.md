@@ -2,7 +2,7 @@
 
 ## Why
 
-With the grants introduced by [add-profiles](../archive/2026-12-23-add-profiles/proposal.md),
+With the grants introduced by [add-profiles](../2026-12-23-add-profiles/proposal.md),
 a Docker client can be given a socket explicitly. Its bind sources then resolve
 in the daemon's filesystem, so a project in the private home can select a
 different directory on the host. Clients can issue HTTP requests directly.
