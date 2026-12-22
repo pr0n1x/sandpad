@@ -1,0 +1,32 @@
+#!/usr/bin/make -f
+
+export PATH := /usr/lib/rust-1.97/bin:$(PATH)
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR = $(CURDIR)/debian/cargo-target
+# Bound peak memory on the PPA builder when linking the desktop editor.
+export CARGO_PROFILE_RELEASE_LTO = off
+export SANDPAD_LIBEXEC = /usr/libexec/sandpad
+jobs = $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_build:
+	cargo --config debian/cargo.toml build --workspace --release --frozen -j $(or $(jobs),1)
+
+override_dh_auto_test:
+	debian/cargo-target/release/sandpad --version | grep -Fx "sandpad $$(dpkg-parsechangelog -SVersion | cut -d- -f1)"
+	debian/cargo-target/release/sandpad-ui --help
+	desktop-file-validate crates/ui/sandpad-ui.desktop
+
+override_dh_auto_install:
+	install -Dm755 sandpad-icon.sh debian/sandpad-ui/usr/bin/sandpad-icon
+	python3 debian/notices.py > debian/third-party.txt
+
+# Cargo verifies the original manifests and any fixtures in vendored crates.
+override_dh_clean:
+	dh_clean -Xvendor/
+
+# Vendored autotools files are Cargo inputs covered by crate checksums.
+override_dh_update_autotools_config:
+override_dh_autoreconf:

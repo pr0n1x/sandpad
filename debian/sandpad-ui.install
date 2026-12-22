@@ -1,0 +1,3 @@
+debian/cargo-target/release/sandpad-ui usr/bin
+crates/ui/sandpad-ui.desktop usr/share/applications
+crates/ui/sandpad-ui.svg usr/share/icons/hicolor/scalable/apps

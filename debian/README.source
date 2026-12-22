@@ -1,0 +1,54 @@
+Sandpad packages for Ubuntu 26.04 (Resolute), amd64
+===================================================
+
+Build from a checkout with the release tags. The first changelog entry
+selects the tag, e.g. 0.5.0-1~ppa1~resolute1 uses v0.5.0. The release
+sources come from that tag. The debian/ directory comes from the current
+checkout. Keep the packaging directory free of build products.
+
+Source preparation needs Git, just, dpkg-dev, debhelper, xz-utils,
+Cargo and cargo-vendor-filterer. Install the binary build dependencies
+from Resolute with universe and updates enabled. The packaged Rust 1.97
+toolchain is also suitable for source preparation.
+
+    sudo apt install git just dpkg-dev debhelper xz-utils cargo-vendor-filterer
+    sudo apt build-dep ./
+    export PATH="/usr/lib/rust-1.97/bin:$PATH"
+    just deb
+
+For a source-only upload run 'just deb-source'. Both targets prepare
+an unsigned source package under workdir/debian/ in a new directory.
+The binary target then extracts the .dsc and builds its packages there.
+The first preparation fetches the locked crates and filters them for
+x86_64-unknown-linux-gnu. Building the resulting source needs no access
+to crates.io. The builder checks the CLI, editor and desktop entry.
+Run 'just p' separately on a host that supports unprivileged sandboxes.
+
+Keep the .orig.tar.xz file for the release. For subsequent revisions,
+increment the PPA revision in debian/changelog and reuse the exact
+archive you previously uploaded. Use only a trusted archive.
+
+    SANDPAD_ORIG=/path/to/sandpad_0.5.0.orig.tar.xz just deb-source
+
+PPA publication
+---------------
+
+Install ppa-dev-tools, devscripts and dput. Use a Launchpad account
+with an uploaded OpenPGP key. Create the public archive once, replacing
+OWNER with the Launchpad username or team.
+
+    ppa create --owner-name OWNER --architectures amd64 --public sandpad
+
+Review the source package in the output directory. Sign the source
+changes with the fingerprint registered to the uploader and upload
+the source changes file. Use the same owner and archive as above.
+
+    debsign -kFINGERPRINT sandpad_*_source.changes
+    dput ppa:OWNER/sandpad sandpad_*_source.changes
+
+Check that the Resolute build succeeds and the packages are published
+on Launchpad before advertising the archive. From an Ubuntu 26.04 host
+that trusts this PPA, install the desired components with APT.
+
+    sudo add-apt-repository ppa:OWNER/sandpad
+    sudo apt install sandpad sandpad-askroot sandpad-ui

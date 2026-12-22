@@ -1,0 +1,51 @@
+Source: sandpad
+Section: utils
+Priority: optional
+Maintainer: Maxim Makarov <maxim.pronix@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo-1.97,
+ rustc-1.97,
+ pkgconf,
+ libfontconfig-dev,
+ libfreetype-dev,
+ libwayland-dev,
+ libx11-dev,
+ libxkbcommon-dev,
+ libxkbcommon-x11-dev,
+ desktop-file-utils,
+ python3 (>= 3.11)
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/pr0n1x/sandpad
+Vcs-Git: https://github.com/pr0n1x/sandpad.git
+Vcs-Browser: https://github.com/pr0n1x/sandpad
+
+Package: sandpad
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, bubblewrap, util-linux
+Recommends: dbus-daemon, fuse-overlayfs, fuse3, iproute2, libcap2-bin, passt
+Suggests: sandpad-askroot (= ${binary:Version}), sandpad-ui (= ${binary:Version})
+Description: run applications in per-box bubblewrap sandboxes
+ Sandpad gives each box a private home and isolates applications from the
+ host network by default. It supports explicit host resource grants,
+ persistent system layers, reusable profiles and sandbox-specific routing.
+
+Package: sandpad-askroot
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, sandpad (= ${binary:Version}),
+ fuse-overlayfs, fuse3, libwayland-client0, libxkbcommon0, libfontconfig1
+Recommends: libvulkan1
+Description: host approval dialog and sandbox command shim for Sandpad
+ Applications granted root requests can ask to run commands as root
+ inside the box. A dialog on the host presents each request for approval.
+
+Package: sandpad-ui
+Section: x11
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, sandpad (= ${binary:Version}),
+ desktop-file-utils, fontconfig, hicolor-icon-theme, imagemagick (>= 8:7),
+ libwayland-client0, libx11-xcb1, libfontconfig1, libvulkan1
+Description: desktop launcher editor for Sandpad
+ Create and edit sandboxed desktop launchers, choose profile overrides,
+ and draw badges to distinguish launchers for different boxes.

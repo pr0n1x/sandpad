@@ -77,3 +77,11 @@ publish *args:
 clean:
     @echo "Running cargo clean"
     cargo clean
+
+# Build the unsigned Launchpad source upload for the release in debian/changelog.
+deb-source:
+    ./scripts/build-debian.sh source
+
+# Build the source upload and .debs from its unpacked contents.
+deb:
+    ./scripts/build-debian.sh binary

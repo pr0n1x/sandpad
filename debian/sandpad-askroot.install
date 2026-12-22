@@ -1,0 +1,2 @@
+debian/cargo-target/release/sandpad-askroot-dialog usr/libexec/sandpad
+debian/cargo-target/release/sandpad-askroot-shim usr/libexec/sandpad

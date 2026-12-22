@@ -44,6 +44,22 @@ profile at launch. The Sandbox section lets you set the time zone, DNS
 and gateways. The profile can supply the named interface and enable IPv6
 for these overrides.
 
+### Debian packages for Ubuntu
+
+On Ubuntu 26.04 (Resolute) amd64, `just deb` builds packages from the
+release tag selected by `debian/changelog`. From the output directory,
+install the launcher with `sudo apt install ./sandpad_*_amd64.deb`.
+To install all three packages, run the following command.
+
+```sh
+sudo apt install ./sandpad_*_amd64.deb ./sandpad-askroot_*_amd64.deb ./sandpad-ui_*_amd64.deb
+```
+
+`sandpad-askroot` supplies both helpers for `-a root`. `sandpad-ui` adds
+the editor to the desktop menu and installs the badge tool as
+`sandpad-icon`. See [debian/README.source](debian/README.source) for
+build dependencies, source-only builds and Launchpad PPA uploads.
+
 ## What it does
 
 `sandpad` launches the app with:
