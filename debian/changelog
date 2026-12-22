@@ -1,3 +1,11 @@
+sandpad (0.6.0-1~ppa1~resolute1) resolute; urgency=medium
+
+  * Add Docker socket proxying and bind path translation for trusted boxes.
+  * Enable Docker access on direct system Docker CLI launches.
+  * Preserve executable symlink paths in shared project directories.
+
+ -- Maxim Makarov <maxim.pronix@gmail.com>  Wed, 23 Dec 2026 04:00:09 +0700
+
 sandpad (0.5.0-1~ppa1~resolute1) resolute; urgency=medium
 
   * Package the sandbox launcher, root request helpers and desktop editor.
