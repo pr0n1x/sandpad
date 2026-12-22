@@ -147,14 +147,6 @@ pub fn run() -> Result<ExitCode, RunError> {
     if opts.root || opts.net() || opts.askroot() {
         push(&mut net_args, &["--uid", "0", "--gid", "0"]);
     }
-    // Hold bwrap until the host helpers are ready. With -n the sandbox
-    // also gets its resolv.conf — its contents
-    // come through one of them — bound at the symlink target (e.g.
-    // systemd-resolved's stub under /run), creating its directory; must
-    // come after the /etc bind or it gets buried
-    let pipes = (opts.net() || opts.usb() || opts.askroot() || opts.docker())
-        .then(net::Pipes::new)
-        .transpose()?;
     // -x: the X11 socket and auth cookie; DISPLAY ":1" or "host:1.0" -> "1"
     let mut x11_args: Vec<OsString> = Vec::new();
     if opts.x11() {
@@ -381,6 +373,15 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
     }
     let app = app.expect("an app to run");
+    let docker_socket = (opts.docker() || docker::is_client(&app))
+        .then(|| docker::endpoint(&bound))
+        .transpose()?;
+
+    // Hold bwrap until the host helpers are ready. With -n a pipe also
+    // supplies the sandbox's resolv.conf after the /etc bind.
+    let pipes = (opts.net() || opts.usb() || opts.askroot() || docker_socket.is_some())
+        .then(net::Pipes::new)
+        .transpose()?;
 
     // -a root mounts the --root view too: the root service writes the
     // system layer as uid 0, which the plain view's bookkeeping would deny
@@ -614,13 +615,9 @@ pub fn run() -> Result<ExitCode, RunError> {
     if let Some(sock) = &askroot_socket {
         args.extend(askroot::bwrap_args(sock, &runtime)?);
     }
-    let docker_socket = if opts.docker() {
-        let socket = docker::endpoint(&bound)?;
+    if docker_socket.is_some() {
         docker::environment(&mut args);
-        Some(socket)
-    } else {
-        None
-    };
+    }
     // the host's session bus and session manager are out of reach: point
     // at the sandbox's own bus, drop the manager (its socket is in the host's
     // /tmp; ICE would otherwise complain about a non-local host at startup).

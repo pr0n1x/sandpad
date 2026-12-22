@@ -512,7 +512,14 @@ for `-p NAME` and `--save-profile NAME`.
 
 ## Docker access
 
-**Only grant `-a docker` to software you trust with your Docker daemon.**
+Running the system Docker CLI directly enables `-a docker` automatically.
+For example, `sandpad -b runet docker ps` and
+`sandpad -b runet -a docker /usr/bin/docker ps` use the same sandbox settings.
+Sandpad checks the executable path after `PATH` lookup (`/usr/bin/docker`,
+`/bin/docker` or `/usr/local/bin/docker`). Give `-a docker` explicitly to
+other installations, shells, scripts and programs that call Docker.
+
+**Only use Docker access in a box you trust with your Docker daemon.**
 Any process in the box can issue Docker API calls, including starting
 privileged containers and changing existing containers. A standard rootful
 daemon can give those processes [root access to the host](https://docs.docker.com/engine/security/#docker-daemon-attack-surface).

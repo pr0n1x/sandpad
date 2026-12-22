@@ -34,6 +34,15 @@ pub enum DockerError {
     Proxy(#[from] io::Error),
 }
 
+/// Only the system client paths imply daemon access. A project may
+/// supply its own executable named docker earlier on PATH.
+pub fn is_client(app: &Path) -> bool {
+    matches!(
+        app.to_str(),
+        Some("/usr/bin/docker" | "/bin/docker" | "/usr/local/bin/docker")
+    )
+}
+
 pub fn endpoint(binds: &[Bind]) -> Result<PathBuf, DockerError> {
     let host = std::env::var("DOCKER_HOST");
     let path = match &host {

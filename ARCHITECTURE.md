@@ -133,8 +133,8 @@ process's exit ([How a run fails](#how-a-run-fails)).
    everything after it is the app's own. Apply the selected profile and
    check overrides here. A profile save ends the run at this step.
 2. **Resolve the app** to an absolute path, and note what it implies: an app
-   under `/snap` turns on `--snap`; an app outside every bound directory will
-   be bound in by itself.
+   under `/snap` turns on `--snap` and a direct system Docker launch enables
+   `-a docker`. An app outside every bound directory is bound in by itself.
 3. **Resolve the box** and, if it has system layers or root is asked for,
    **mount the layers** on the host (`boxdir::mount_layer`). This takes the
    box's `LayerLock`.
@@ -614,6 +614,11 @@ on the shim's stderr and exits 125 when it cannot get into the sandbox,
 127 when the command cannot start.
 
 ## Docker socket (`-a docker`)
+
+After executable lookup, `docker::is_client` checks the direct app path
+against the system Docker locations. An automatic grant and an explicit
+grant use the same endpoint selection and helper startup. Neither the app's
+arguments nor the contents of a shell script affect this check.
 
 The grant and the canonical path of the host Unix socket are part of the
 sandbox shape. The environment edits apply to new and joined commands.

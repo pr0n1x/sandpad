@@ -2525,6 +2525,20 @@ fn docker_permission_and_daemon_are_part_of_the_sandbox_identity() {
         ])
         .output()
         .unwrap();
+    if Path::new("/usr/bin/docker").is_file() {
+        for app in ["docker", "/usr/bin/docker"] {
+            let client = s
+                .sandpad()
+                .env("DOCKER_HOST", format!("unix://{socket}"))
+                .env("PATH", "/usr/bin:/bin")
+                .arg("-b")
+                .arg(s.box_dir())
+                .args(["-z", "studio", app, "--version"])
+                .output()
+                .unwrap();
+            assert!(client.status.success(), "{app}: {}", stderr(&client));
+        }
+    }
     let different = command(&other).arg("true").output().unwrap();
     let absent = s.sh(&["-z", "studio"], "true");
     assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
@@ -2532,4 +2546,26 @@ fn docker_permission_and_daemon_are_part_of_the_sandbox_identity() {
     assert_eq!(lines(&joined), ["unix:///run/docker.sock"]);
     assert!(!different.status.success() && stderr(&different).contains("DOCKER_HOST"));
     assert!(!absent.status.success() && stderr(&absent).contains("-a docker"));
+}
+
+#[test]
+fn docker_in_arguments_or_a_project_path_does_not_grant_daemon_access() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("docker-namesake");
+    let script = "test ! -S /run/docker.sock && test ! -S /var/run/docker.sock";
+    let project = s.dir.join("docker");
+    fs::write(&project, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [vec!["docker"], vec!["sh", "-c", script, "/usr/bin/docker"]] {
+        let run = s
+            .sandpad()
+            .env("PATH", format!("{}:/usr/bin:/bin", s.dir.display()))
+            .env("DOCKER_HOST", "tcp://localhost:2375")
+            .arg("-b")
+            .arg(s.box_dir())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", stderr(&run));
+    }
 }

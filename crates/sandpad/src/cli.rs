@@ -245,7 +245,8 @@ Known permissions:
            dialog per request); root means the box's own system
            layer, never the host
   docker   Docker API proxy with box bind paths. Trusted apps only,
-           the daemon can control the host"
+           the daemon can control the host. Automatic for the
+           system Docker CLI launched directly."
     )]
     pub permissions: Vec<Permission>,
 
