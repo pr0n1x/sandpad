@@ -358,7 +358,7 @@ fn usb_permission_binds_the_whole_dev_with_a_private_shm() {
     // withheld by default: the minimal /dev
     assert_eq!(lines(&s.sh(&[], script))[0], "no-usb");
     // granted: the host's /dev as is, except a private /dev/shm
-    let out = lines(&s.sh(&["-p", "usb"], script));
+    let out = lines(&s.sh(&["-a", "usb"], script));
     let host_hidraws = fs::read_dir("/dev")
         .unwrap()
         .flatten()
@@ -1157,7 +1157,7 @@ fn a_named_sandbox_is_joined_by_the_same_options_in_another_order() {
             &ro,
             "-w",
             &more,
-            "-p",
+            "-a",
             "camera,usb",
         ],
         "touch /tmp/from-first; echo ready; exec sleep 30",
@@ -1166,12 +1166,12 @@ fn a_named_sandbox_is_joined_by_the_same_options_in_another_order() {
     // binds and permissions shuffled, split and clustered differently
     let o = s.sh(
         &[
-            "-pusb",
+            "-a=usb",
             "-w",
             &more,
             "-r",
             &ro,
-            "--permissions=camera",
+            "--allow=camera",
             "--bind",
             &rw,
             "-zord",
@@ -1181,7 +1181,7 @@ fn a_named_sandbox_is_joined_by_the_same_options_in_another_order() {
     assert_eq!(lines(&o), ["joined"], "{}", stderr(&o));
     // the same order, one bind short: not the same options
     let o = s.sh(
-        &["-z", "ord", "-w", &rw, "-r", &ro, "-p", "camera,usb"],
+        &["-z", "ord", "-w", &rw, "-r", &ro, "-a", "camera,usb"],
         see,
     );
     assert_eq!(o.status.code(), Some(1));
@@ -1306,7 +1306,7 @@ fn root_permission_asks_the_host_and_runs_the_command_as_root() {
     let o = s
         .sandpad()
         .env("SANDPAD_ASKROOT_DIALOG", &dialog)
-        .args(["-p", "root", "-b"])
+        .args(["-a", "root", "-b"])
         .arg(s.box_dir())
         .args([
             "sh",
@@ -1352,7 +1352,7 @@ fn root_permission_asks_the_host_and_runs_the_command_as_root() {
     let o = s
         .sandpad()
         .env("SANDPAD_ASKROOT_DIALOG", &dialog)
-        .args(["-p", "root", "-b"])
+        .args(["-a", "root", "-b"])
         .arg(s.box_dir())
         .args(["sh", "-c", "sudo id -u; echo $?"])
         .output()
@@ -1374,7 +1374,7 @@ fn a_failed_root_request_is_one_line_and_status_1() {
     let o = s
         .sandpad()
         .env("SANDPAD_ASKROOT_DIALOG", &dialog)
-        .args(["-p", "root", "-b"])
+        .args(["-a", "root", "-b"])
         .arg(s.box_dir())
         .args([
             "sh",
@@ -1737,7 +1737,7 @@ fn interactive_root_shell_returns_to_the_requesting_shell() {
     )
     .unwrap();
     fs::set_permissions(s.dir.join("dialog"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut pty = Pty::start(&s, &["-p", "root"]);
+    let mut pty = Pty::start(&s, &["-a", "root"]);
     pty.until("PTY_PROMPT> ");
     // Both nested shells read the PTY and must hand it back to the shim,
     // which exits and lets the requesting shell resume its own job control.
@@ -1797,7 +1797,7 @@ fn sudo_login_starts_an_interactive_root_shell() {
     );
     assert!(setup.status.success(), "{}", stderr(&setup));
     let home = root_home.to_str().unwrap();
-    let mut pty = Pty::command(&s, &["-p", "root", "-w", home], &["sudo", "-i"]);
+    let mut pty = Pty::command(&s, &["-a", "root", "-w", home], &["sudo", "-i"]);
     pty.until("LOGIN_READY\r\n");
     pty.send("printf 'ROOT_UID=%s\\nROOT_HOME=%s\\nROOT_SHELL=%s\\nROOT_CWD=%s\\n' \"$(id -u)\" \"$HOME\" \"$SHELL\" \"$PWD\"\n");
     pty.until("ROOT_UID=0\r\n");
@@ -1814,7 +1814,7 @@ fn sudo_login_starts_an_interactive_root_shell() {
     let output = s
         .sandpad()
         .env("SANDPAD_ASKROOT_DIALOG", s.dir.join("dialog"))
-        .args(["-p", "root", "-b"])
+        .args(["-a", "root", "-b"])
         .arg(s.box_dir())
         .args([
             "-w", home, "sudo", "--login", "printf", "%s\\n", "a b", "x'y", "",
@@ -2117,4 +2117,196 @@ fn dns_overrides_a_layered_resolver_for_one_run() {
         fs::read_to_string(resolver).unwrap(),
         "nameserver 192.0.2.2\n"
     );
+}
+
+fn save_profile(s: &Scratch, args: &[&str], reply: &str) -> Output {
+    let mut child = s
+        .sandpad()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(reply.as_bytes())
+        .unwrap();
+    wait_for(&mut child, GONE_TIMEOUT);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn handwritten_profile_and_preview_use_named_fields() {
+    let s = Scratch::new("named-settings");
+    let file = s.home().join("sandpad/profile.toml");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let input = r#"[vpnina101]
+network = "vpnina101"
+ip-route = "10.9.0.1"
+dns = "1.1.1.1"
+allow = ["camera", "usb"]
+"#;
+    fs::write(&file, format!("# local profile\n{input}")).unwrap();
+    let args = ["-p", "vpnina101", "--save-profile", "copy", "--dns", "none"];
+    let copied = save_profile(&s, &args, "yes\n");
+    assert!(copied.status.success(), "{}", stderr(&copied));
+    let expected = input
+        .replace("[vpnina101]", "[copy]")
+        .replace("1.1.1.1", "none");
+    assert!(stderr(&copied).contains(&expected));
+    let output = fs::read_to_string(file).unwrap();
+    assert_eq!(output, format!("# local profile\n{input}\n{expected}"));
+}
+
+#[test]
+fn profiles_need_confirmation_and_preserve_unrelated_settings() {
+    let s = Scratch::new("profile-save");
+    let file = s.home().join("sandpad/profile.toml");
+    let args = [
+        "--save-profile",
+        "test.vpn",
+        "-a=usb,camera",
+        "-b",
+        "a box",
+        "-n=tun0",
+        "--dns",
+        "1.1.1.1",
+        "app",
+        "private-argument",
+    ];
+    for reply in ["", "no\n", "\n", "perhaps\n"] {
+        let o = save_profile(&s, &args, reply);
+        assert!(!o.status.success());
+        assert!(stderr(&o).contains("Warning: this will create profile 'test.vpn'"));
+        assert!(!file.exists());
+    }
+    let o = save_profile(&s, &args, "yes\n");
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("private-argument"));
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+    let initial = fs::read_to_string(&file).unwrap();
+    assert!(initial.contains(r#"allow = ["camera", "usb"]"#));
+    assert!(initial.contains(r#"["test.vpn"]"#));
+    assert!(initial.contains("a box"));
+    assert!(!initial.contains("private-argument"));
+    assert!(!s.home().join("sandpad/a box").exists());
+
+    let variant = [
+        "--dns",
+        "none",
+        "-a=root",
+        "--profile",
+        "test.vpn",
+        "--save-profile",
+        "other",
+    ];
+    let copied = save_profile(&s, &variant, "Y\n");
+    assert!(copied.status.success(), "{}", stderr(&copied));
+    let before = fs::read_to_string(&file).unwrap();
+    let doc = before.parse::<toml_edit::DocumentMut>().unwrap();
+    let saved = &doc["other"];
+    assert_eq!(saved["box"].as_str(), Some("a box"));
+    assert_eq!(saved["network"].as_str(), Some("tun0"));
+    assert_eq!(saved["dns"].as_str(), Some("none"));
+    assert_eq!(saved["allow"][0].as_str(), Some("root"));
+    assert_eq!(saved["allow"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["test.vpn"]["dns"].as_str(), Some("1.1.1.1"));
+    let declined = save_profile(&s, &args, "n\n");
+    assert!(stderr(&declined).contains("replace profile 'test.vpn'"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    let replaced = save_profile(&s, &["--save-profile", "test.vpn", "-a=usb"], "y\n");
+    assert!(replaced.status.success(), "{}", stderr(&replaced));
+    let text = fs::read_to_string(file).unwrap();
+    assert!(text.contains(r#"allow = ["usb"]"#));
+    assert!(!text.contains("camera"));
+    assert!(text.contains(r#"allow = ["root"]"#));
+}
+
+#[test]
+fn profiles_reject_actions_bad_data_and_missing_names() {
+    let s = Scratch::new("profile-errors");
+    let dir = s.home().join("sandpad");
+    let file = dir.join("profile.toml");
+    let missing = s.sh(&["-p", "root"], "echo started");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("profile 'root' not found"));
+    fs::create_dir_all(&dir).unwrap();
+    for entry in [
+        "reset-system = true",
+        r#"profile = "bad""#,
+        r#"save-profile = "bad""#,
+        r#"command = "sh""#,
+        "bogus = true",
+        r#"allow = "unknown""#,
+        r#"allow = ["camera", "unknown"]"#,
+        r#"allow = ["camera", false]"#,
+        r#"allow = ["usb,root"]"#,
+        r#"network = ["eth0"]"#,
+        r#"network = """#,
+        r#"ipv6 = "true""#,
+        "network = false\nnetwork-2 = \"eth0\"",
+        "dns = 42",
+        "dns = [",
+    ] {
+        let content = format!("[bad]\n{entry}\n");
+        fs::write(&file, &content).unwrap();
+        let o = s.sh(&["--profile=bad"], "echo started");
+        assert!(!o.status.success(), "{entry}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), content);
+    }
+    let bad = save_profile(&s, &["--save-profile", "bad"], "yes\n");
+    assert!(!bad.status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "[bad]\ndns = [\n");
+    let reset = s
+        .sandpad()
+        .args(["--reset-system", "--save-profile", "bad"])
+        .output()
+        .unwrap();
+    assert_eq!(reset.status.code(), Some(2));
+}
+
+#[test]
+fn profile_settings_and_direct_options_share_a_sandbox() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(Path::new("/usr/share/zoneinfo/UTC").exists(), "no UTC");
+    let s = Scratch::new("profile-join");
+    let saved = save_profile(
+        &s,
+        &["--save-profile", "work", "-b", "work", "--tz", "UTC"],
+        "y\n",
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let mut owner = hold(
+        &s,
+        &["--tz", "UTC"],
+        "touch /tmp/from-owner; echo ready; exec sleep 30",
+    );
+    let run = s.sh(&["-p", "work"], r#"test -f /tmp/from-owner && echo "$TZ""#);
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, GONE_TIMEOUT);
+    assert_eq!(lines(&run), ["UTC"]);
+    let own = s
+        .sandpad()
+        .args([
+            "-p",
+            "work",
+            "sh",
+            "-c",
+            r#"echo "$TZ"; touch "$HOME/from-profile"; echo "$1""#,
+            "sh",
+            "-a=usb",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lines(&own), ["UTC", "-a=usb"]);
+    assert!(s
+        .home()
+        .join("sandpad/work")
+        .join(s.home().strip_prefix("/").unwrap())
+        .join("from-profile")
+        .exists());
 }

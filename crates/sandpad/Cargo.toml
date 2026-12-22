@@ -33,6 +33,7 @@ libc.workspace = true
 sandpad-askroot = { path = "../askroot", version = "0.4.0" }
 thiserror.workspace = true
 tempfile = "3"
+toml_edit = "0.25"
 
 [lints]
 workspace = true

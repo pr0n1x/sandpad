@@ -8,6 +8,7 @@ pub mod cli;
 mod join;
 mod net;
 mod owned;
+mod profile;
 mod timezone;
 mod tty;
 mod uevent;
@@ -31,6 +32,8 @@ use util::{home, output, realpath_e, warn, which};
 pub enum RunError {
     #[error(transparent)]
     Cli(#[from] cli::CliError),
+    #[error(transparent)]
+    Profile(#[from] profile::ProfileError),
     #[error(transparent)]
     BoxDir(#[from] boxdir::BoxError),
     #[error(transparent)]
@@ -87,13 +90,27 @@ fn exit_status(code: i32) -> ExitCode {
 /// why there is none.
 pub fn run() -> Result<ExitCode, RunError> {
     let argv: Vec<String> = std::env::args().collect();
-    let opts = cli::parse(argv.into_iter().skip(1).collect())?;
+    let mut opts = cli::parse(argv.into_iter().skip(1).collect())?;
+    let home = home()?;
+    if opts.profile.is_some() || opts.save_profile.is_some() {
+        let profiles = profile::Profiles::open(&home)?;
+        if let Some(name) = opts.profile.take() {
+            opts.inherit(profiles.load(&name)?);
+            opts.validate()?;
+        }
+        if let Some(name) = opts.save_profile.take() {
+            if let Some(zone) = &opts.timezone {
+                timezone::validate(zone)?;
+            }
+            profiles.save(&name, &opts)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     if let Some(zone) = &opts.timezone {
         timezone::validate(zone)?;
     }
     let bound = opts.binds()?;
     let own = opts.own();
-    let home = home()?;
     let mut args: Vec<OsString> = Vec::new();
     let push =
         |args: &mut Vec<OsString>, items: &[&str]| args.extend(items.iter().map(OsString::from));
@@ -118,16 +135,16 @@ pub fn run() -> Result<ExitCode, RunError> {
         bind_args.extend(["--chdir".into(), cd.into()]);
     }
 
-    // --root, -n or -p root: map the real uid to 0 inside. With -n it's
+    // --root, -n or -a root: map the real uid to 0 inside. With -n it's
     // required: pasta can only gain caps in the sandbox userns if its uid
     // maps to root there (its self-hardening blocks the join otherwise) —
-    // like rootless podman/docker. With -p root it is what the approved
+    // like rootless podman/docker. With -a root it is what the approved
     // commands run as
     let mut net_args: Vec<OsString> = Vec::new();
     if opts.root || opts.net() || opts.askroot() {
         push(&mut net_args, &["--uid", "0", "--gid", "0"]);
     }
-    // -n, -p usb and -p root: the pipes bwrap gets (its helpers need the
+    // -n, -a usb and -a root: the pipes bwrap gets (its helpers need the
     // sandbox's pid), and with -n the sandbox resolv.conf — its contents
     // come through one of them — bound at the symlink target (e.g.
     // systemd-resolved's stub under /run), creating its directory; must
@@ -168,7 +185,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
     }
 
-    // -p camera: --dev gives a minimal /dev with no video nodes, so bind each
+    // -a camera: --dev gives a minimal /dev with no video nodes, so bind each
     // V4L2 device (and the media controller nodes some drivers pair with them)
     let mut camera_args: Vec<OsString> = Vec::new();
     if opts.camera() {
@@ -193,11 +210,11 @@ pub fn run() -> Result<ExitCode, RunError> {
             }
         }
         if camera_args.is_empty() {
-            warn("-p camera: no /dev/video* devices found");
+            warn("-a camera: no /dev/video* devices found");
         }
     }
 
-    // -p usb: the whole host /dev, so a device that re-enumerates while the
+    // -a usb: the whole host /dev, so a device that re-enumerates while the
     // sandbox runs (a firmware update reboots the device into its bootloader,
     // with new USB and hidraw nodes) stays reachable; binding single nodes
     // at start can't follow that. /dev/shm is kept private, /run/udev read
@@ -226,7 +243,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     };
 
     // the app: resolved like `which` does, so `sandpad ping` and
-    // `sandpad /usr/bin/ping` run the same binary and (with -a) share a box
+    // `sandpad /usr/bin/ping` run the same binary and share a box
     let (app, app_args): (Option<PathBuf>, Vec<String>) = match opts.cmd.split_first() {
         Some((name, rest)) => {
             let p = which(name).ok_or_else(|| RunError::AppNotFound { name: name.clone() })?;
@@ -250,7 +267,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // nesting a second userns, whose parent owns the netns — pasta can't
     // control that from inside the nested ns, and the app's un-rooting
     // (unroot.rs) is a nested userns itself. So where the uid is mapped to 0
-    // (-n, -p root) the ban is a limit set from outside instead (net.rs):
+    // (-n, -a root) the ban is a limit set from outside instead (net.rs):
     // one namespace, the un-rooting one, or none under --root
     let uid0 = opts.net() || opts.askroot();
     let snap_app = app
@@ -293,7 +310,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         );
     }
 
-    // -n and -p root map the real uid to 0; un-root the app again unless
+    // -n and -a root map the real uid to 0; un-root the app again unless
     // --root asks for root (see unroot.rs)
     let app_wrap: Vec<String> = if uid0 && !opts.root {
         unroot::wrapper()
@@ -362,7 +379,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     }
     let app = app.expect("an app to run");
 
-    // -p root mounts the --root view too: the root service writes the
+    // -a root mounts the --root view too: the root service writes the
     // system layer as uid 0, which the plain view's bookkeeping would deny
     let root_view = opts.root || opts.askroot();
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or(RunError::NoRuntimeDir)?);
@@ -555,7 +572,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             p.into_os_string(),
         ]);
     }
-    // --root / -p root: the rootshim, into the runtime dir
+    // --root / -a root: the rootshim, into the runtime dir
     if root_view {
         let (fd, a) = boxdir::rootshim_args(&runtime)?;
         args.extend(a);
@@ -587,7 +604,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     } else {
         None
     };
-    // -p root: the shim over sudo and pkexec, and the socket it reaches the
+    // -a root: the shim over sudo and pkexec, and the socket it reaches the
     // host by; the server behind it is bound once this run is known not to
     // join another sandbox (askroot_host below)
     let askroot_socket = opts.askroot().then(|| askroot::socket_path(&runtime));
@@ -666,7 +683,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.daemon, "--daemon");
         flag(opts.root, "--root");
         flag(snap, "--snap");
-        flag(opts.askroot(), "-p root");
+        flag(opts.askroot(), "-a root");
         flag(
             opts.net(),
             &match opts.out_if() {
@@ -683,8 +700,8 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
         flag(opts.no_map_gw, "--no-map-gw");
         flag(opts.x11(), "-x");
-        flag(opts.camera(), "-p camera");
-        flag(opts.usb(), "-p usb");
+        flag(opts.camera(), "-a camera");
+        flag(opts.usb(), "-a usb");
         let mut own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
         own.sort();
         own.dedup();
@@ -945,7 +962,7 @@ fn bind_destinations(args: &[OsString]) -> Vec<PathBuf> {
 /// mountpoint of the app's read-only file bind when
 /// it lies in the box home (an empty file bwrap creates there, and the
 /// directories down to it that didn't exist), deepest first, and files of
-/// its own (the -p root socket).
+/// its own (the -a root socket).
 struct Cleanup {
     layer: Option<boxdir::LayerLock>,
     timezone: Option<tempfile::TempDir>,

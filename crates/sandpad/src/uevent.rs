@@ -1,4 +1,4 @@
-//! -p usb: forward udev events into the sandbox. Hot-plug events are
+//! -a usb: forward udev events into the sandbox. Hot-plug events are
 //! netlink multicasts in the host's network namespace; a sandbox netns gets
 //! none, so libudev users (Chromium's WebHID and WebUSB, hidapi) never learn
 //! of a device that appears or re-enumerates after the app started — a
@@ -29,7 +29,7 @@ pub fn forward(child_pid: i32) -> Option<i32> {
     let host = match uevent_socket(UDEV_GROUP) {
         Ok(s) => s,
         Err(error) => {
-            warn(format!("-p usb: no udev event forwarding: {error}"));
+            warn(format!("-a usb: no udev event forwarding: {error}"));
             return None;
         }
     };
@@ -38,7 +38,7 @@ pub fn forward(child_pid: i32) -> Option<i32> {
     let (user, net) = match (user, net) {
         (Ok(u), Ok(n)) => (u, n),
         (Err(error), _) | (_, Err(error)) => {
-            warn(format!("-p usb: no udev event forwarding: {error}"));
+            warn(format!("-a usb: no udev event forwarding: {error}"));
             return None;
         }
     };
@@ -47,7 +47,7 @@ pub fn forward(child_pid: i32) -> Option<i32> {
     match unsafe { libc::fork() } {
         -1 => {
             warn(format!(
-                "-p usb: no udev event forwarding: fork: {}",
+                "-a usb: no udev event forwarding: fork: {}",
                 io::Error::last_os_error()
             ));
             None
@@ -74,7 +74,7 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
         // SAFETY: a valid fd and flag
         if unsafe { libc::setns(ns.as_raw_fd(), flag) } < 0 {
             warn(format!(
-                "-p usb: udev event forwarding stopped: setns: {}",
+                "-a usb: udev event forwarding stopped: setns: {}",
                 io::Error::last_os_error()
             ));
             return 1;
@@ -83,7 +83,7 @@ fn relay(host: OwnedFd, user: fs::File, net: fs::File) -> i32 {
     let inner = match uevent_socket(0) {
         Ok(s) => s,
         Err(error) => {
-            warn(format!("-p usb: udev event forwarding stopped: {error}"));
+            warn(format!("-a usb: udev event forwarding stopped: {error}"));
             return 1;
         }
     };

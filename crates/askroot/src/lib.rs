@@ -1,4 +1,4 @@
-//! `sandpad -p root`: a program inside a sandbox runs `sudo` or `pkexec`,
+//! `sandpad -a root`: a program inside a sandbox runs `sudo` or `pkexec`,
 //! the user is asked on the host, and the command runs as root inside the
 //! sandbox if they approve. Three parts:
 //!

@@ -1,5 +1,5 @@
 //! The shim: what runs as `/usr/bin/sudo`, `/usr/bin/pkexec` and
-//! `/usr/bin/su` inside a `sandpad -p root` sandbox. Parses the command line as the program it
+//! `/usr/bin/su` inside a `sandpad -a root` sandbox. Parses the command line as the program it
 //! stands in for would, sends the request to the host over the socket in
 //! `$XDG_RUNTIME_DIR`, and exits with the command's status — or fails the
 //! way sudo does without a password.
@@ -29,7 +29,7 @@ enum ShimError {
     /// The server's own words for a request it could not carry out.
     #[error("{message}")]
     Server { message: String },
-    #[error("no root service in this sandbox (it needs `sandpad -p root`)")]
+    #[error("no root service in this sandbox (it needs `sandpad -a root`)")]
     NoService,
     #[error("cannot reach the sandbox's root service")]
     Unreachable { source: AskError },

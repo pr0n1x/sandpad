@@ -136,9 +136,9 @@ pub struct Helpers<'a> {
     /// --snap where the uid is mapped to 0: how many user namespaces may
     /// still be created in the sandbox — the app's un-rooting one, or none
     pub userns_limit: Option<u32>,
-    /// -p usb: the udev event relay
+    /// -a usb: the udev event relay
     pub usb: bool,
-    /// -p root: the server for the sudo/pkexec shims inside
+    /// -a root: the server for the sudo/pkexec shims inside
     pub askroot: Option<crate::askroot::Host>,
     /// Whether the command prefix creates a nested user namespace to map.
     pub unroot: bool,
@@ -612,7 +612,7 @@ struct Started {
     bwrap: Option<i32>,
     /// bwrap's child, the sandbox's init: not ours to reap
     init: Option<i32>,
-    /// -p usb: the udev event relay, forked by us
+    /// -a usb: the udev event relay, forked by us
     relay: Option<i32>,
 }
 
@@ -658,8 +658,8 @@ fn reap(pid: i32) {
 }
 
 /// Run bwrap with helpers that need its namespaces: spawn it held on the
-/// block fd, attach pasta (-n), start the udev event relay (-p usb) and
-/// the root server (-p root), set sysctls, release it, write the app's
+/// block fd, attach pasta (-n), start the udev event relay (-a usb) and
+/// the root server (-a root), set sysctls, release it, write the app's
 /// nested uid map, wait. A failure on the way stops what was started.
 pub fn run(
     bwrap_args: &[OsString],

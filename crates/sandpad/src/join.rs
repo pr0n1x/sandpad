@@ -877,11 +877,11 @@ mod tests {
         let m = mismatch(
             "ff",
             &s(&["-b /b", "-n", "-x"]),
-            &s(&["-b /b", "-p camera"]),
+            &s(&["-b /b", "-a camera"]),
         );
         assert!(m.contains("sandbox 'ff'"));
         assert!(m.contains("only the running one has: -n, -x\n"));
-        assert!(m.contains("only this run has: -p camera\n"));
+        assert!(m.contains("only this run has: -a camera\n"));
         let m = mismatch("ff", &s(&["-n"]), &s(&[]));
         assert!(m.contains("only this run has: (nothing)"));
     }

@@ -107,10 +107,16 @@ pub fn is_sandpad_exec(exec: &str) -> bool {
     Launch::parse(exec).is_some()
 }
 
+/// The fourth radio option forces auto even if the profile restricts ports.
+pub const EXPLICIT_AUTO: usize = 3;
+
 /// What a launcher's -l specs amount to, for the editor: the mode (0 auto,
 /// 1 none, 2 listed ports) and the port specs.
-pub fn listen_mode(listen: &Listen) -> (usize, Vec<String>) {
-    match listen {
+pub fn listen_mode(opts: &Cli) -> (usize, Vec<String>) {
+    match &opts.listen() {
+        Listen::Auto if opts.profile.is_some() && !opts.listen_specs.is_empty() => {
+            (EXPLICIT_AUTO, Vec::new())
+        }
         Listen::Auto => (0, Vec::new()),
         Listen::None => (1, Vec::new()),
         Listen::Ports { tcp, udp } => (
@@ -133,6 +139,7 @@ pub fn listen_specs(mode: usize, ports: &str) -> Vec<ListenSpec> {
         .filter(|spec| !matches!(spec, ListenSpec::Auto | ListenSpec::None))
         .collect();
     match mode {
+        EXPLICIT_AUTO => vec![ListenSpec::Auto],
         0 => Vec::new(),
         2 if !listed.is_empty() => listed,
         _ => vec![ListenSpec::None],
@@ -170,8 +177,8 @@ impl Launch {
             return None;
         }
         let mut opts = cli::parse(words[i + 1..].to_vec()).ok()?;
-        // --reset-system has no launcher, with an app or without
-        if opts.reset {
+        // One-off administrative actions have no desktop launcher.
+        if opts.reset || opts.save_profile.is_some() {
             return None;
         }
         let mut cmd = std::mem::take(&mut opts.cmd).into_iter();
@@ -311,7 +318,7 @@ mod tests {
         let l = Launch::parse("sandpad -Z -n -l 8080 --listen=80,443 -l 5353/udp app").unwrap();
         assert!(l.opts.daemon && l.opts.net());
         assert_eq!(
-            listen_mode(&l.opts.listen()),
+            listen_mode(&l.opts),
             (2, s(&["8080", "80,443", "5353/udp"]))
         );
         assert_eq!(
@@ -333,7 +340,7 @@ mod tests {
         assert_eq!(specs(2, "bogus"), s(&["none"]));
         let mode = |args: &str| {
             let l = Launch::parse(&format!("sandpad -n {args} app")).unwrap();
-            listen_mode(&l.opts.listen())
+            listen_mode(&l.opts)
         };
         assert_eq!(mode(""), (0, vec![]));
         assert_eq!(mode("-l 80 -l auto"), (0, vec![]));
@@ -350,8 +357,25 @@ mod tests {
     }
 
     #[test]
+    fn profile_launchers_keep_overrides_without_opening_the_profile() {
+        let launch = Launch::parse(
+            "sandpad --profile missing --dns inherit -l auto -a=usb,camera app -p %U",
+        )
+        .unwrap();
+        let saved = launch.to_exec();
+        assert_eq!(
+            saved,
+            "sandpad -p missing --dns inherit -l auto -a=camera,usb app -p %U"
+        );
+        assert_eq!(Launch::parse(&saved).unwrap().to_exec(), saved);
+        let (mode, _) = listen_mode(&launch.opts);
+        assert_eq!(listen_specs(mode, ""), [ListenSpec::Auto]);
+        assert!(Launch::parse("sandpad --save-profile work app").is_none());
+    }
+
+    #[test]
     fn chrome_launcher() {
-        let exec = "env CHROME_DESKTOP=google-chrome-runet.desktop sandpad -b runet -n=enp39s0 -x -p camera /opt/google/chrome/google-chrome --no-sandbox --class=google-chrome-runet %U";
+        let exec = "env CHROME_DESKTOP=google-chrome-runet.desktop sandpad -b runet -n=enp39s0 -x -a=camera /opt/google/chrome/google-chrome --no-sandbox --class=google-chrome-runet %U";
         let l = Launch::parse(exec).expect("parses");
         assert_eq!(
             l.env,
@@ -383,13 +407,13 @@ mod tests {
         assert_eq!(l.opts.bind_args[0].kind, BindKind::Rw);
         assert_eq!(l.opts.chdir.as_deref(), Some("/home/me"));
         assert_eq!(l.to_exec(), exec);
-        let exec = "sandpad -n -p camera,usb -b wault -r /opt/x /opt/x/AppRun --no-sandbox";
+        let exec = "sandpad -n -a camera,usb -b wault -r /opt/x /opt/x/AppRun --no-sandbox";
         let l = Launch::parse(exec).expect("parses");
         assert!(l.opts.usb() && l.opts.out_if().is_none());
         assert_eq!(l.opts.bind_args[0].kind, BindKind::Ro);
         assert_eq!(
             l.to_exec(),
-            "sandpad -b wault -n -p camera,usb -r /opt/x /opt/x/AppRun --no-sandbox"
+            "sandpad -b wault -n -a=camera,usb -r /opt/x /opt/x/AppRun --no-sandbox"
         );
     }
 

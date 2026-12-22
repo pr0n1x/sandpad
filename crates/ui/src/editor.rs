@@ -154,6 +154,7 @@ pub struct Draft {
     pub program: Entity<InputState>,
 
     // sandbox
+    pub profile: Entity<InputState>,
     pub box_mode: usize,
     pub box_name: Entity<InputState>,
     pub net: bool,
@@ -167,7 +168,7 @@ pub struct Draft {
     pub dns: Entity<InputState>,
     pub no_map_gw: bool,
     pub daemon: bool,
-    /// -l: 0 auto, 1 none, 2 the ports listed in `listen_ports`
+    /// -l: 0 default, 1 none, 2 listed ports, 3 explicit auto over a profile
     pub listen_mode: usize,
     /// -l port specs, separated by spaces
     pub listen_ports: Entity<InputState>,
@@ -378,6 +379,7 @@ impl Draft {
             badge_flag: choice(window, cx, flags, 0),
             badge_out: input(window, cx, "installed as", ""),
             program: input(window, cx, "/usr/bin/program", ""),
+            profile: input(window, cx, "optional name from ~/sandpad/profile.toml", ""),
             box_mode: 0,
             box_name: input(window, cx, "box name, or a directory", ""),
             net: false,
@@ -467,6 +469,7 @@ impl Draft {
         self.ipv6 = o.ipv6;
         self.no_map_gw = o.no_map_gw;
         for (field, text) in [
+            (self.profile.clone(), &o.profile),
             (self.timezone.clone(), &o.timezone),
             (self.ip_route.clone(), &o.ip_route),
             (self.ip6_route.clone(), &o.ip6_route),
@@ -474,7 +477,7 @@ impl Draft {
         ] {
             self.set_text(&field, text.as_deref().unwrap_or(""), window, cx);
         }
-        let (mode, ports) = listen_mode(&o.listen());
+        let (mode, ports) = listen_mode(o);
         self.listen_mode = mode;
         self.set_text(&self.listen_ports.clone(), &ports.join(" "), window, cx);
         self.daemon = o.daemon;
@@ -587,6 +590,7 @@ impl Draft {
             })
             .collect();
         let optional = |field| Some(value(field, cx)).filter(|s| !s.is_empty());
+        o.profile = optional(&self.profile);
         o.chdir = optional(&self.chdir);
         o.timezone = optional(&self.timezone);
         if self.net {
@@ -604,12 +608,15 @@ impl Draft {
                     .collect(),
                 None => vec![String::new()],
             };
+        }
+        let profile = o.profile.is_some();
+        if self.net || profile {
             o.ipv6 = self.ipv6;
             o.dns = optional(&self.dns);
             o.no_map_gw = self.no_map_gw;
-            if o.out_if().is_some() {
+            if o.out_if().is_some() || (profile && !self.net) {
                 o.ip_route = optional(&self.ip_route);
-                if self.ipv6 {
+                if self.ipv6 || profile {
                     o.ip6_route = optional(&self.ip6_route);
                 }
             }
@@ -1147,9 +1154,17 @@ impl Draft {
                 )),
         );
 
+        let profile = !value(&self.profile, cx).is_empty();
         let sandbox = section("Sandbox").child(
             v_flex()
                 .gap_3()
+                .child(row("Profile  -p", Input::new(&self.profile)))
+                .when(profile, |el| {
+                    el.child(hint(
+                        "Fields show overrides. Unset options come from the profile at launch.",
+                        cx,
+                    ))
+                })
                 .child(row(
                     "Box",
                     h_flex()
@@ -1164,7 +1179,11 @@ impl Draft {
                                     }
                                     cx.notify();
                                 }))
-                                .child(Radio::new("box-default").label("shared default"))
+                                .child(Radio::new("box-default").label(if profile {
+                                    "from profile"
+                                } else {
+                                    "shared default"
+                                }))
                                 .child(Radio::new("box-named").label("named  -b")),
                         )
                         .when(self.box_mode == 1, |el| {
@@ -1177,51 +1196,68 @@ impl Draft {
                     h_flex()
                         .items_center()
                         .gap_4()
-                        .child(check("net", "outbound  -n", self.net, cx, |d, v| d.net = v))
+                        .child(check(
+                            "net",
+                            if profile {
+                                "override  -n"
+                            } else {
+                                "outbound  -n"
+                            },
+                            self.net,
+                            cx,
+                            |d, v| d.net = v,
+                        ))
                         .when(self.net, |el| {
                             el.child(hint("via", cx))
                                 .child(div().w(px(220.)).child(Select::new(&self.iface)))
-                                .child(check("ipv6", "IPv6  -6", self.ipv6, cx, |d, v| d.ipv6 = v))
+                        })
+                        .when(self.net || profile, |el| {
+                            el.child(check("ipv6", "IPv6  -6", self.ipv6, cx, |d, v| d.ipv6 = v))
                         }),
                 ))
+                .when(
+                    (self.net && self.pinned(cx)) || (profile && !self.net),
+                    |el| {
+                        el.child(row("IPv4 gateway", Input::new(&self.ip_route)))
+                            .when(self.ipv6 || profile, |el| {
+                                el.child(row("IPv6 gateway", Input::new(&self.ip6_route)))
+                            })
+                    },
+                )
                 .when(self.net && self.pinned(cx), |el| {
-                    el.child(row("IPv4 gateway", Input::new(&self.ip_route)))
-                        .when(self.ipv6, |el| {
-                            el.child(row("IPv6 gateway", Input::new(&self.ip6_route)))
-                        })
-                        .child(row(
-                            "Also via",
-                            v_flex()
-                                .gap_2()
-                                .children(self.via.iter().enumerate().map(|(ix, v)| {
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(div().w(px(220.)).child(Select::new(v)))
-                                        .child(remove_button(("via-rm", ix), cx, move |d| {
-                                            if ix < d.via.len() {
-                                                d.via.remove(ix);
-                                            }
-                                        }))
-                                }))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(add_button(
-                                            "via-add",
-                                            "Add interface",
-                                            cx,
-                                            |d, w, cx| d.add_via(w, cx),
-                                        ))
-                                        .child(hint(
-                                            "its own routes only, e.g. a VPN's subnets  -n=IFACE",
-                                            cx,
-                                        )),
-                                ),
-                        ))
+                    el.child(row(
+                        "Also via",
+                        v_flex()
+                            .gap_2()
+                            .children(self.via.iter().enumerate().map(|(ix, v)| {
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(220.)).child(Select::new(v)))
+                                    .child(remove_button(("via-rm", ix), cx, move |d| {
+                                        if ix < d.via.len() {
+                                            d.via.remove(ix);
+                                        }
+                                    }))
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(add_button(
+                                        "via-add",
+                                        "Add interface",
+                                        cx,
+                                        |d, w, cx| d.add_via(w, cx),
+                                    ))
+                                    .child(hint(
+                                        "its own routes only, e.g. a VPN's subnets  -n=IFACE",
+                                        cx,
+                                    )),
+                            ),
+                    ))
                 })
-                .when(self.net, |el| {
+                .when(self.net || profile, |el| {
                     el.child(row("DNS", Input::new(&self.dns)))
                         .child(row(
                             "Gateway",
@@ -1240,22 +1276,35 @@ impl Draft {
                                 .gap_3()
                                 .child(
                                     RadioGroup::horizontal("listen-mode")
-                                        .selected_index(Some(self.listen_mode))
+                                        .selected_index(Some(
+                                            if !profile && self.listen_mode == exec::EXPLICIT_AUTO {
+                                                0
+                                            } else {
+                                                self.listen_mode
+                                            },
+                                        ))
                                         .on_click(cx.listener(|this, ix: &usize, _, cx| {
                                             if let Some(d) = this.draft.as_mut() {
                                                 d.listen_mode = *ix;
                                             }
                                             cx.notify();
                                         }))
-                                        .child(
-                                            Radio::new("listen-auto")
-                                                .label("any port, from the LAN too"),
-                                        )
+                                        .child(Radio::new("listen-auto").label(if profile {
+                                            "from profile"
+                                        } else {
+                                            "any port, from the LAN too"
+                                        }))
                                         .child(Radio::new("listen-none").label("none  -l none"))
                                         .child(
                                             Radio::new("listen-ports")
                                                 .label("listed ports, on localhost  -l"),
-                                        ),
+                                        )
+                                        .when(profile, |group| {
+                                            group.child(
+                                                Radio::new("listen-explicit-auto")
+                                                    .label("any port  -l auto"),
+                                            )
+                                        }),
                                 )
                                 .when(self.listen_mode == 2, |el| {
                                     el.child(div().flex_1().child(Input::new(&self.listen_ports)))
@@ -1263,7 +1312,7 @@ impl Draft {
                         ))
                 })
                 .child(row(
-                    "Permissions",
+                    "Allow  -a",
                     h_flex()
                         .items_center()
                         .gap_4()
@@ -1274,7 +1323,7 @@ impl Draft {
                         .child(check("x11", "X11  -x", self.x11, cx, |d, v| d.x11 = v))
                         .child(check(
                             "askroot",
-                            "sudo asks on the host  -p root",
+                            "sudo asks on the host  -a root",
                             self.askroot,
                             cx,
                             |d, v| d.askroot = v,

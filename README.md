@@ -22,11 +22,11 @@ ln -s "$PWD/target/release/sandpad" ~/bin/sandpad
 Or from [crates.io](https://crates.io/crates/sandpad), into `~/.cargo/bin`:
 
 ```sh
-cargo install sandpad sandpad-askroot   # the second only for -p root
+cargo install sandpad sandpad-askroot   # the second only for -a root
 ```
 
 The workspace builds three binaries, all into `target/release/`: `sandpad`
-(`crates/sandpad/`), and for `-p root` (`crates/askroot/`) the
+(`crates/sandpad/`), and for `-a root` (`crates/askroot/`) the
 `sandpad-askroot-shim` that stands in for `sudo`/`pkexec`/`su` inside a
 sandbox and the `sandpad-askroot-dialog` that asks you on the host. (Two
 small C programs, `rootshim.c` and `ttyexec.c`, are compiled by `build.rs`
@@ -38,10 +38,11 @@ all work), then in `/usr/libexec/sandpad/` (or the dir given as
 puts `sandpad` alone in a bin dir) and `/usr/local/libexec/sandpad/`, then
 on `PATH`. Nothing else needs them.
 
-The desktop launcher editor (`sandpad-ui`) exposes the time zone, DNS
-and gateway settings in Sandbox. Select a named interface to set its
-default gateways and enable IPv6 to edit the IPv6 gateway. Blank fields
-inherit the corresponding settings.
+The desktop launcher editor (`sandpad-ui`) keeps the profile name and
+explicit overrides in the launcher. Settings left unset come from the
+profile at launch. The Sandbox section lets you set the time zone, DNS
+and gateways. The profile can supply the named interface and enable IPv6
+for these overrides.
 
 ## What it does
 
@@ -84,8 +85,8 @@ inherit the corresponding settings.
   as usual), with nothing on it but the apps of that sandbox. That is what
   lets a second run joining the first talk to it (see below): Firefox asks
   its running instance for a new window over the session bus.
-  The webcam is not either, unless granted with `-p camera`, nor are USB
-  and HID devices without `-p usb`.
+  The webcam is not either, unless granted with `-a camera`, nor are USB
+  and HID devices without `-a usb`.
 - **System appearance**: the host's theme configs (`~/.config/kdeglobals`,
   GTK `settings.ini`, `qt5ct`/`qt6ct`, `~/.themes`, `~/.icons`, and the
   dconf database `~/.config/dconf/user`) are bound read-only into the box
@@ -106,7 +107,7 @@ inherit the corresponding settings.
   creation fail instead, and Firefox handles that case: it prints
   `CanCreateUserNamespace() clone() failure` once at startup and runs its
   tabs without that layer, as it does under Flatpak. Under `-n` and
-  `-p root` the bwrap option would get in the way of pasta and of the
+  `-a root` the bwrap option would get in the way of pasta and of the
   app's un-rooting (see `-n`), so there the same ban is the sysctl
   `user.max_user_namespaces`, set from outside before the app starts: to
   1, the one namespace that un-roots the app, or to 0 under `--root`.
@@ -123,14 +124,16 @@ inherit the corresponding settings.
 ## Usage
 
 ```sh
-sandpad [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-p|--permissions LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [-p|--profile NAME] [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-a|--allow LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [OPTIONS] --save-profile NAME
 sandpad [-b NAME|DIR] --reset-system
 ```
 
 Use `sandpad --help` for full option descriptions, `sandpad -h` for a
 short reference, and `sandpad --version` for the installed version.
 Options stop at the app: everything after it is passed through verbatim.
-Use `--` before the app if its name starts with `-`.
+Use `--` before the app if its name starts with `-`. See [Profiles](#profiles)
+for `-p NAME` and `--save-profile NAME`.
 
 - `-i`, `--interactive` — drop `--new-session` so an interactive shell inside
   the sandbox gets job control (like `docker run -i`). Only safe when the
@@ -153,7 +156,7 @@ Use `--` before the app if its name starts with `-`.
   started under that name otherwise: `sandpad -z ff -b work -n firefox`,
   then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
   for one set of options: a run with the same ID but other options that
-  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-p`, `--own`,
+  shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-a`, `--own`,
   `--root`, `--snap`, `--timezone`, `--dns`, `--ip-route`, `--ip6-route`,
   `--no-map-gw`)
   doesn't join and doesn't start — it exits with status 1, listing the
@@ -303,10 +306,10 @@ Use `--` before the app if its name starts with `-`.
   cookie) through, for X11-only apps such as Qt builds without the Wayland
   plugin. Weakens isolation: X11 clients can snoop each other's windows and
   input.
-- `-p LIST`, `--permissions LIST` — grant the app extra access to host
-  resources that are withheld by default; comma-separated, repeatable
-  (`-p camera` or `-p camera,foo`). Unknown names are rejected. Known
-  permissions:
+- `-a LIST`, `--allow LIST` — grant the app extra access to host
+  resources. You can list grants together (`-a=usb,camera`) or repeat the
+  option (`-a=usb -a=camera` or `--allow usb --allow camera`). Sandpad
+  rejects unknown names.
   - `camera` — the webcam(s): every `/dev/video*` (V4L2) and `/dev/media*`
     node is bound into the sandbox's otherwise minimal `/dev`. Without the
     D-Bus session bus there is no camera portal, so apps must use V4L2
@@ -382,7 +385,7 @@ Use `--` before the app if its name starts with `-`.
     sandbox, since the plain view can't be written even by uid 0. That
     makes the permission sticky in effect: files the approved commands
     create carry no ownership record, so a later run of the box without
-    `-p root` shows them as root's, read-only — the same rule as for
+    `-a root` shows them as root's, read-only — the same rule as for
     anything a `--root` run installs. The dialog keeps you in the loop; it
     is not a boundary between the app and root, since the FUSE daemon
     sees both as the same host uid.
@@ -400,7 +403,7 @@ Use `--` before the app if its name starts with `-`.
   are yours already are left alone; one that can't be read stays as it is,
   with a warning; a PATH that isn't there ends the run. Each copy is a
   mount, so this is for a handful of configs (256 at most), not for
-  `/etc`. Under `--root` and `-p root` every system file reads as yours
+  `/etc`. Under `--root` and `-a root` every system file reads as yours
   anyway and the option does nothing. It shapes the sandbox, like a bind.
 - **The system layer** (no option: a box has one once `usr/`, `etc/`,
   `opt/` or `var/` exist in it, which a `--root` run creates; every start
@@ -488,13 +491,77 @@ Use `--` before the app if its name starts with `-`.
   box; layers a sandbox left mounted by dying without cleaning up are taken
   down on the way. Takes no app: `sandpad -b mybox --reset-system`.
 
+## Profiles
+
+Use `-p NAME` or `--profile NAME` to reuse settings from
+`~/sandpad/profile.toml`. A run with no selector ignores this file.
+
+```sh
+sandpad --save-profile work -b work --tz UTC
+sandpad -p work date
+sandpad -p work --tz Asia/Tokyo date
+```
+
+For a tunnel, save its network settings once and override DNS per run.
+
+```sh
+sandpad --save-profile vpn -n=vpnina101 --ip-route 10.9.0.1 --dns 1.1.1.1 --no-map-gw -l none
+sandpad -p vpn --dns none sh
+```
+
+`--save-profile NAME` shows the settings and warns before creating or
+replacing the entry. Type `y` or `yes` to confirm. Any other answer,
+including an empty line or end of input, cancels the save. Saving exits
+without running an app. If supplied, the app and its arguments are
+skipped. Use `sandpad -p work --tz Asia/Tokyo --save-profile tokyo`
+to save an independent copy. A system reset cannot be saved.
+
+Each top-level TOML table names a profile. Quote interface names, IP
+addresses, paths and other strings. Switches use `true` or `false`.
+
+```toml
+[vpnina101]
+network = "vpnina101"
+ip-route = "10.9.0.1"
+dns = "1.1.1.1"
+
+[work]
+box = "work"
+timezone = "UTC"
+
+[devices]
+allow = ["camera", "usb"]
+ro-bind = "/opt/shared files"
+```
+
+Use the long option names without the leading dashes, with `network`
+for `--net`. Set `network = true` for plain `-n`, or omit the field for
+an offline profile. A named interface selects that link. Separate DNS
+servers with commas in one string.
+
+For `allow`, use one permission per array element. Sandpad also reads
+`allow = "camera"` and `allow = "camera,usb"`. Saving writes an array
+even for one permission, such as `allow = ["camera"]`. An empty array
+grants nothing through `allow`. X11 has its own switch, `x11 = true`.
+
+To repeat `network`, `listen`, `bind`, `ro-bind`, `workdir` or `own`,
+add a suffix such as `network-2` or `bind-3`. File order determines
+interface and bind order. Sandpad rejects unknown settings and values
+of the wrong type.
+
+Explicit CLI values win on either side of the selector. Supplying `-n`,
+`-l`, `--own`, access grants (`-a` and `-x`) or binds (`-w`, `-W`, `-r`)
+replaces that entire group. For example, `sandpad -p devices -a=usb sh`
+keeps the read-only bind and grants only USB. An explicit `-i` or `-d`
+selects the session mode. Other switches enable features, so omitting a
+switch leaves it enabled if the profile sets it. Relative paths resolve
+from the directory where you run Sandpad. Only use profiles you trust.
+A change to the file can grant additional access to future runs.
+
 ## Joining a running sandbox
 
-Every run makes a sandbox of its own, so two of them can't see each other:
-a second `sandpad -a firefox` is a second Firefox that can't find the
-first, and there is no way to open a shell next to a running app for a
-look inside. So by default a run whose box and options match a sandbox
-already running joins it instead, like `docker exec`: the command runs in
+By default a run whose box and options match a sandbox already running
+joins it, like `docker exec`: the command runs in
 that sandbox's namespaces — its processes, `/tmp`, IPC, hostname and
 network — as the same uid, with the same environment, working directory
 (`-c`/`-W`) and session (`-i`) rules a sandbox of its own would give it,
@@ -502,7 +569,7 @@ and is killed when the sandbox ends. `-s` starts a separate one as before.
 
 What has to match is every option that decides what the app would see
 inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
-`-l`, `-x`, `-p`, `--root`, `--snap` (given, or turned on by a snap app).
+`-l`, `-x`, `-a`, `--root`, `--snap` (given, or turned on by a snap app).
 The command, `-c`, `-i`, `-d` and the environment don't count. What a sandbox
 has because of its app — an app outside every bind bound in by itself
 (see below) — is recorded with it, and a command joins if the sandbox has

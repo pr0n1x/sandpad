@@ -6,6 +6,7 @@ the options do; this file says how.
 
 - [The model in one page](#the-model-in-one-page)
 - [Source layout](#source-layout)
+- [Profiles](#profiles)
 - [Life of a run](#life-of-a-run)
 - [How a run fails](#how-a-run-fails)
 - [Process trees](#process-trees)
@@ -16,8 +17,8 @@ the options do; this file says how.
 - [Signals and the terminal](#signals-and-the-terminal)
 - [Network (`-n`)](#network--n)
 - [The box and its system layers](#the-box-and-its-system-layers)
-- [Root on request (`-p root`)](#root-on-request--p-root)
-- [Devices (`-p usb`, `-p camera`)](#devices--p-usb--p-camera)
+- [Root on request (`-a root`)](#root-on-request--a-root)
+- [Devices (`-a usb`, `-a camera`)](#devices--a-usb--a-camera)
 - [Embedded helpers](#embedded-helpers)
 - [Files and locks](#files-and-locks)
 - [Looking at a running sandbox](#looking-at-a-running-sandbox)
@@ -69,13 +70,14 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/main.rs            the binary: calls the library's `run()`
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
+  src/profile.rs         named options, confirmation and atomic file replacement
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
   src/unroot.rs          the nested user namespace that gives the app its real uid back
   src/owned.rs           root's files a reader wants owned by root or you (ssh, --own), as your copies
-  src/askroot.rs         -p root, host side: socket, bwrap arguments, the root runner
-  src/uevent.rs          -p usb: relaying udev events into the sandbox
+  src/askroot.rs         -a root, host side: socket, bwrap arguments, the root runner
+  src/uevent.rs          -a usb: relaying udev events into the sandbox
   src/timezone.rs        zoneinfo validation and private time zone files
   src/tty.rs             -i: handing the terminal's foreground group to the command
   src/util.rs            paths, mounts, xattrs, running tools, memfd binds, process names
@@ -86,7 +88,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   build.rs               compiles the four C files; they are include_bytes!'d
   tests/sandpad.rs       integration tests that run real sandboxes in scratch boxes
 
-crates/askroot/          -p root, both sides of the socket (lib + two binaries)
+crates/askroot/          -a root, both sides of the socket (lib + two binaries)
   src/lib.rs             protocol, sudo/pkexec/su command-line parsers, the server
   src/bin/shim.rs        `sandpad-askroot-shim`: stands in for sudo, pkexec, su inside
   src/bin/dialog.rs      `sandpad-askroot-dialog`: the Approve/Deny window on the host
@@ -99,6 +101,26 @@ it: the C helpers are compiled at build time and carried inside it. The two
 askroot binaries are the exception, found by lookup next to the executable
 under a libexec directory, or on `PATH`.
 
+## Profiles
+
+The editor and launcher both parse options without reading files.
+`profile.rs` opens `$HOME/sandpad/profile.toml` on the host for explicit
+profile operations. Each top-level TOML table names a profile. The launcher
+reads settings in file order and passes recognized options through
+the CLI parser. Each permission in an `allow` array becomes a separate
+grant. A string uses the CLI's comma-separated syntax. The preview
+and file writer both serialize `allow` as an array.
+A profile cannot name a command or request
+another profile, a save or a reset. The launcher overlays CLI settings, then checks
+the combined options before resolving resources. Only the resulting
+settings contribute to sandbox identity.
+
+Saving previews the resulting TOML table on stderr and reads confirmation
+from stdin. After consent, Sandpad locks the containing directory, checks
+that the file still matches the version it read, and replaces it atomically
+with a private file in the same directory. It preserves unrelated entries.
+Saving returns before box setup, registry lookup and app launch.
+
 ## Life of a run
 
 `run()` in `lib.rs` is one long function, in this order. It returns the
@@ -106,7 +128,8 @@ status the run ends with, or a `RunError`; `main` turns either into the
 process's exit ([How a run fails](#how-a-run-fails)).
 
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
-   everything after it is the app's own.
+   everything after it is the app's own. Apply the selected profile and
+   check overrides here. A profile save ends the run at this step.
 2. **Resolve the app** to an absolute path, and note what it implies: an app
    under `/snap` turns on `--snap`; an app outside every bound directory will
    be bound in by itself.
@@ -131,7 +154,7 @@ process's exit ([How a run fails](#how-a-run-fails)).
      (`exec`, when there is nothing to clean up afterwards) or by spawning
      it and waiting (`net::run` when helpers are needed).
 8. **Clean up** (`Cleanup` and `LayerLock` drop): unmount layers if this was
-   the last sandbox on the box, remove the `-p root` socket and stray
+   the last sandbox on the box, remove the `-a root` socket and stray
    mountpoints.
 
 ## How a run fails
@@ -189,7 +212,7 @@ bwrap
    └─ app
 ```
 
-**A plain run with helpers** (`-n`, `-p usb`, `-p root`, layers, `-i`):
+**A plain run with helpers** (`-n`, `-a usb`, `-a root`, layers, `-i`):
 
 ```
 sandpad                  waits for bwrap, forwards signals, cleans up
@@ -197,7 +220,7 @@ sandpad                  waits for bwrap, forwards signals, cleans up
 │  └─ bwrap              pid 1 inside
 │     ├─ dbus-daemon
 │     └─ app
-└─ sandpad-uevent        -p usb only
+└─ sandpad-uevent        -a usb only
 pasta                    -n only; detaches itself, attached to the sandbox's netns
 ```
 
@@ -237,7 +260,7 @@ Your uid inside depends on the options:
 | Options | bwrap maps you to | The app runs as |
 |---|---|---|
 | none | your own uid | your uid |
-| `-n` or `-p root` | 0 | your uid, via a nested namespace |
+| `-n` or `-a root` | 0 | your uid, via a nested namespace |
 | `--root` | 0 | 0 (fake root) |
 
 **Why 0 under `-n`.** pasta configures the sandbox's network from outside
@@ -270,7 +293,7 @@ it creates are yours.
 
 **`--snap`.** Snap builds must not be able to create user namespaces (the
 Firefox snap crashes its tab processes where they can). Without a uid-0
-mapping this is bwrap's `--disable-userns`. With `-n` or `-p root` it is the
+mapping this is bwrap's `--disable-userns`. With `-n` or `-a root` it is the
 sysctl `user.max_user_namespaces`, written into the sandbox's namespace
 before the app is released (`net.rs`, `userns_limit`): 1 where the app is
 un-rooted, the nested namespace taking the one slot, and 0 under `--root`.
@@ -464,7 +487,7 @@ the app has not started yet:
    routes;
 2. sysctls are written through `nsenter`: `ping_group_range`, and the
    `--snap` namespace limit;
-3. the udev relay and the `-p root` server are started;
+3. the udev relay and the `-a root` server are started;
 4. the block pipe is released and the app starts;
 5. the app's uid map is written (`unroot.rs`).
 
@@ -530,7 +553,7 @@ There are two views of the same layers:
   and reports from it, so what an installer put there reads as root's and
   is read-only to the app;
 - the **`--root` view** reports every file as yours (root, inside), so an
-  installer can change whatever it can read. `-p root` mounts this view
+  installer can change whatever it can read. `-a root` mounts this view
   for the whole sandbox.
 
 `rootshim.so` is preloaded into `--root` commands: it keeps the owner's
@@ -548,7 +571,7 @@ A setup that fails — a directory that cannot be created, a
 lock it took, so the layers it had mounted by then go with it unless
 another sandbox is on the box.
 
-## Root on request (`-p root`)
+## Root on request (`-a root`)
 
 A program inside runs `sudo`, `pkexec` or `su`; you are asked on the host;
 if you approve, the command runs as uid 0 *of the sandbox*.
@@ -573,9 +596,9 @@ sudo cmd
   does, but stays in the sandbox's first user namespace, where your uid is
   0, and runs the command on the shim's descriptors.
 
-How it fails. Setting `-p root` up — finding the shim, listening on the
+How it fails. Setting `-a root` up — finding the shim, listening on the
 socket — is part of the run: `askroot::RootError` reaches `main` like any
-module's error, `sandpad: -p root: <cause>`, status 1. Once the sandbox
+module's error, `sandpad: -a root: <cause>`, status 1. Once the sandbox
 runs, a request that fails does not end it. The server thread turns the
 error — the dialog that cannot run or answers neither `approve` nor
 `deny`, a request it cannot read, a runner that cannot fork — into the
@@ -588,10 +611,10 @@ are binaries of their own: their `main` prints one line, the dialog then
 on the shim's stderr and exits 125 when it cannot get into the sandbox,
 127 when the command cannot start.
 
-## Devices (`-p usb`, `-p camera`)
+## Devices (`-a usb`, `-a camera`)
 
-`-p camera` binds the V4L2 and media nodes into the otherwise minimal
-`/dev`. `-p usb` binds the host's whole `/dev`.
+`-a camera` binds the V4L2 and media nodes into the otherwise minimal
+`/dev`. `-a usb` binds the host's whole `/dev`.
 
 Hot-plug events are netlink multicasts in the host's network namespace,
 which a sandbox never sees. `uevent.rs` forks a relay, shown as
@@ -674,7 +697,8 @@ configuration of its own:
 - `exec.rs` parses and prints the `Exec` line. The sandpad options in it
   are read by `cli::parse` and written by `Cli::to_args`, which resolve
   nothing against the filesystem: a launcher whose directory is gone
-  still loads;
+  still loads. The editor keeps profile references and explicit overrides
+  such as `--dns inherit` and `-l auto` until launch.
 - `desktop.rs` is a line-preserving `.desktop` reader and writer;
 - `editor.rs` is the form; `rules.rs` holds per-program prefills (window
   class, browser flags); `icon.rs` badges icons; `run.rs` launches.

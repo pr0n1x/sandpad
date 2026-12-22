@@ -34,7 +34,7 @@ impl CliError {
 /// filesystem, so a launcher whose directory is gone still reads (sandpad-ui
 /// edits them). Options that stand by themselves are read as fields; what
 /// several of them say together (-i and -d, repeated -n and -l, -x and
-/// -p x11) and what needs the filesystem (binds, paths) through the methods.
+/// -a x11) and what needs the filesystem (binds, paths) through the methods.
 /// [`Cli::to_args`] writes it back.
 /// Help is wrapped by hand: `-h` descriptions fit an 80-column terminal next
 /// to the option column, `--help` paragraphs fit under its indent.
@@ -44,6 +44,7 @@ impl CliError {
     version,
     term_width = 80,
     override_usage = "sandpad [OPTIONS] APP [ARGS]...
+       sandpad [OPTIONS] --save-profile NAME
        sandpad [-b NAME|DIR] --reset-system",
     about = "Run an app inside strict bubblewrap isolation",
     long_about = "Run an app inside strict bubblewrap isolation: own namespaces, no network,
@@ -60,6 +61,14 @@ See README.md for details.",
     args_override_self = true
 )]
 pub struct Cli {
+    /// Use NAME from ~/sandpad/profile.toml
+    #[arg(short = 'p', long, value_name = "NAME", value_parser = profile_name)]
+    pub profile: Option<String>,
+
+    /// Confirm and save these options, then exit
+    #[arg(long, value_name = "NAME", value_parser = profile_name, conflicts_with = "reset")]
+    pub save_profile: Option<String>,
+
     /// Keep the terminal session, for job control
     #[arg(
         short = 'i',
@@ -217,10 +226,10 @@ repeatable. SPEC is one of
     )]
     pub x11_flag: bool,
 
-    /// Grant host access: camera, usb, x11, root
+    /// Allow camera, usb, x11, root (e.g. -a=usb,camera)
     #[arg(
-        short = 'p',
-        long,
+        short = 'a',
+        long = "allow",
         value_name = "LIST",
         value_enum,
         value_delimiter = ',',
@@ -286,14 +295,13 @@ dirs). Refused while a sandbox runs on the box."
         value_name = "APP",
         num_args = 1..,
         trailing_var_arg = true,
-        required_unless_present = "reset",
         long_help = "The app and its arguments, passed through verbatim. Put -- before
 an app whose name starts with '-'."
     )]
     pub cmd: Vec<String>,
 }
 
-/// -p NAME[,NAME...]: named grants of host resources, so new ones don't each
+/// -a NAME[,NAME...]: named grants of host resources, so new ones don't each
 /// need an option letter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Permission {
@@ -353,6 +361,13 @@ impl std::fmt::Display for ListenSpec {
     }
 }
 
+fn profile_name(name: &str) -> Result<String, String> {
+    if name.trim().is_empty() || name.contains(char::is_control) {
+        return Err("expected a nonblank profile name without control characters".into());
+    }
+    Ok(name.into())
+}
+
 fn listen_spec(spec: &str) -> Result<ListenSpec, String> {
     spec.parse()
 }
@@ -398,6 +413,60 @@ pub(crate) enum Dns {
 const INHERIT: &str = "inherit";
 
 impl Cli {
+    pub(crate) fn validate(&self) -> Result<(), CliError> {
+        self.validate_network()?;
+        if self.interactive && self.detach {
+            return Err(CliError::conflict(
+                "--detach leaves the app no terminal: not with -i",
+            ));
+        }
+        if !self.listen_specs.is_empty()
+            && self.listen() != Listen::Auto
+            && !self.net()
+            && self.profile.is_none()
+        {
+            return Err(CliError::conflict("-l/--listen needs -n"));
+        }
+        Ok(())
+    }
+
+    /// The caller supplies the command and any one-off actions.
+    pub(crate) fn inherit(&mut self, defaults: Cli) {
+        self.box_ = self.box_.take().or(defaults.box_);
+        self.zygote = self.zygote.take().or(defaults.zygote);
+        self.chdir = self.chdir.take().or(defaults.chdir);
+        self.timezone = self.timezone.take().or(defaults.timezone);
+        self.ip_route = self.ip_route.take().or(defaults.ip_route);
+        self.ip6_route = self.ip6_route.take().or(defaults.ip6_route);
+        self.dns = self.dns.take().or(defaults.dns);
+        self.separate |= defaults.separate;
+        self.daemon |= defaults.daemon;
+        self.ipv6 |= defaults.ipv6;
+        self.no_map_gw |= defaults.no_map_gw;
+        self.root |= defaults.root;
+        self.snap |= defaults.snap;
+        if !self.interactive && !self.detach {
+            self.interactive = defaults.interactive;
+            self.detach = defaults.detach;
+        }
+        if !self.x11_flag && self.permissions.is_empty() {
+            self.permissions = defaults.permissions;
+            self.x11_flag = defaults.x11_flag;
+        }
+        if self.net_ifs.is_empty() {
+            self.net_ifs = defaults.net_ifs;
+        }
+        if self.listen_specs.is_empty() {
+            self.listen_specs = defaults.listen_specs;
+        }
+        if self.bind_args.is_empty() {
+            self.bind_args = defaults.bind_args;
+        }
+        if self.own.is_empty() {
+            self.own = defaults.own;
+        }
+    }
+
     pub(crate) fn dns_policy(&self) -> Result<Dns, CliError> {
         match self.dns.as_deref().unwrap_or(INHERIT) {
             INHERIT => Ok(Dns::Inherit),
@@ -408,7 +477,7 @@ impl Cli {
                     let ip = address.parse::<IpAddr>().map_err(|_| CliError::conflict(
                         &format!("--dns: invalid server '{address}' (expected inherit, none or IP addresses)")
                     ))?;
-                    if ip.is_ipv6() && !self.ipv6 {
+                    if ip.is_ipv6() && !self.ipv6 && self.profile.is_none() {
                         return Err(CliError::conflict("--dns with an IPv6 server needs -6"));
                     }
                     servers.push(ip);
@@ -420,10 +489,13 @@ impl Cli {
 
     /// Check the draft as well as a parsed command before using network options.
     pub fn validate_network(&self) -> Result<(), CliError> {
-        if self.ip6_route.is_some() && !self.ipv6 {
+        if self.ip6_route.is_some() && !self.ipv6 && self.profile.is_none() {
             return Err(CliError::conflict("--ip6-route needs -6"));
         }
-        if (self.ip_route.is_some() || self.ip6_route.is_some()) && self.out_if().is_none() {
+        if (self.ip_route.is_some() || self.ip6_route.is_some())
+            && self.out_if().is_none()
+            && self.profile.is_none()
+        {
             return Err(CliError::conflict(
                 "--ip-route and --ip6-route need -n=IFACE",
             ));
@@ -442,7 +514,7 @@ impl Cli {
                 )));
             }
         }
-        if !self.net() && (self.no_map_gw || self.dns.is_some()) {
+        if self.profile.is_none() && !self.net() && (self.no_map_gw || self.dns.is_some()) {
             return Err(CliError::conflict("--dns and --no-map-gw need -n"));
         }
         self.dns_policy()?;
@@ -456,7 +528,9 @@ impl Cli {
             ("--ip6-route", self.ip6_route.as_deref()),
             (
                 "--dns",
-                self.dns.as_deref().filter(|value| *value != INHERIT),
+                self.dns
+                    .as_deref()
+                    .filter(|value| *value != INHERIT || self.profile.is_some()),
             ),
         ]
         .into_iter()
@@ -509,7 +583,7 @@ impl Cli {
     }
 
     /// The -n=IFACE interfaces, each once; a bare -n adds nothing
-    fn ifaces(&self) -> Vec<&str> {
+    pub(crate) fn ifaces(&self) -> Vec<&str> {
         let mut ifaces: Vec<&str> = Vec::new();
         for iface in &self.net_ifs {
             if !iface.is_empty() && !ifaces.contains(&iface.as_str()) {
@@ -566,7 +640,7 @@ impl Cli {
         self.permissions.contains(&permission)
     }
 
-    /// -x or -p x11
+    /// -x or -a x11
     pub fn x11(&self) -> bool {
         self.x11_flag || self.permits(Permission::X11)
     }
@@ -579,15 +653,42 @@ impl Cli {
         self.permits(Permission::Usb)
     }
 
-    /// -p root: sudo/pkexec shims and the root service, asking the host
+    /// -a root: sudo/pkexec shims and the root service, asking the host
     pub fn askroot(&self) -> bool {
         self.permits(Permission::Root)
+    }
+
+    /// Grants other than X11, which has a dedicated CLI switch.
+    pub(crate) fn grants(&self) -> Vec<&'static str> {
+        [
+            (self.camera(), "camera"),
+            (self.usb(), "usb"),
+            (self.askroot(), "root"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
     }
 
     /// The options as arguments, in a fixed order, without the app:
     /// `parse` reads them back to the same thing.
     pub fn to_args(&self) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
+        // Keep a value starting with '-' attached so it cannot become
+        // another option when a saved profile or launcher is parsed.
+        let pair = |args: &mut Vec<String>, flag: &str, value: &str| {
+            if value.starts_with('-') {
+                args.push(format!("{flag}={value}"));
+            } else {
+                args.extend([flag.into(), value.into()]);
+            }
+        };
+        if let Some(name) = &self.profile {
+            pair(&mut a, "-p", name);
+        }
+        if let Some(name) = &self.save_profile {
+            pair(&mut a, "--save-profile", name);
+        }
         for (on, option) in [
             (self.joining() == Joining::Interactive, "-i"),
             (self.separate, "-s"),
@@ -598,13 +699,13 @@ impl Cli {
             }
         }
         if let Some(zygote) = &self.zygote {
-            a.extend(["-z".into(), zygote.clone()]);
+            pair(&mut a, "-z", zygote);
         }
         if self.daemon {
             a.push("-Z".into());
         }
         if let Some(name) = &self.box_ {
-            a.extend(["-b".into(), name.clone()]);
+            pair(&mut a, "-b", name);
         }
         if self.net() {
             let ifaces = self.ifaces();
@@ -617,7 +718,7 @@ impl Cli {
             a.push("-6".into());
         }
         for (name, value) in self.sandbox_options() {
-            a.extend([name.into(), value.into()]);
+            pair(&mut a, name, value);
         }
         if self.no_map_gw {
             a.push("--no-map-gw".into());
@@ -628,16 +729,9 @@ impl Cli {
         if self.x11() {
             a.push("-x".into());
         }
-        let permissions: Vec<&str> = [
-            (self.camera(), "camera"),
-            (self.usb(), "usb"),
-            (self.askroot(), "root"),
-        ]
-        .iter()
-        .filter_map(|(on, name)| on.then_some(*name))
-        .collect();
-        if !permissions.is_empty() {
-            a.extend(["-p".into(), permissions.join(",")]);
+        let grants = self.grants();
+        if !grants.is_empty() {
+            a.push(format!("-a={}", grants.join(",")));
         }
         for (on, option) in [
             (self.root, "--root"),
@@ -649,13 +743,13 @@ impl Cli {
             }
         }
         for path in &self.own {
-            a.extend(["--own".into(), path.clone()]);
+            pair(&mut a, "--own", path);
         }
         for b in &self.bind_args {
-            a.extend([b.kind.flag().into(), b.dir.clone()]);
+            pair(&mut a, b.kind.flag(), &b.dir);
         }
         if let Some(dir) = &self.chdir {
-            a.extend(["-c".into(), dir.clone()]);
+            pair(&mut a, "-c", dir);
         }
         a
     }
@@ -710,19 +804,24 @@ fn bind(ro: bool, dir: &str) -> Result<Bind, CliError> {
 }
 
 pub fn parse(args: Vec<String>) -> Result<Cli, CliError> {
+    let cli = parse_options(args)?;
+    if cli.cmd.is_empty() && !cli.reset && cli.save_profile.is_none() {
+        return Err(CliError::Arguments(Cli::command().error(
+            ErrorKind::MissingRequiredArgument,
+            "an application is required",
+        )));
+    }
+    cli.validate()?;
+    Ok(cli)
+}
+
+/// Parse the saved options without requiring an application or looking
+/// up a profile. Only the combined settings must satisfy dependencies.
+pub(crate) fn parse_options(args: Vec<String>) -> Result<Cli, CliError> {
     let matches = Cli::command()
         .try_get_matches_from(std::iter::once("sandpad".to_string()).chain(args))
         .map_err(CliError::Arguments)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(CliError::Arguments)?;
-    cli.validate_network()?;
-    if cli.interactive && cli.detach {
-        return Err(CliError::conflict(
-            "--detach leaves the app no terminal: not with -i",
-        ));
-    }
-    if !cli.listen_specs.is_empty() && cli.listen() != Listen::Auto && !cli.net() {
-        return Err(CliError::conflict("-l/--listen needs -n"));
-    }
     // Clap keeps each kind of bind by itself: put them back in the order
     // given.
     let mut binds = Vec::new();
@@ -1030,14 +1129,66 @@ mod tests {
     }
 
     #[test]
+    fn profile_overrides_are_grouped_before_validation() {
+        let defaults = parse_ok(&[
+            "-n=tun0",
+            "-n=eth0",
+            "-6",
+            "-l",
+            "9999",
+            "-a=usb,root",
+            "-x",
+            "-i",
+            "-w",
+            "/a",
+            "--own",
+            "/old",
+            "app",
+        ]);
+        let mut run = parse_ok(&[
+            "--dns",
+            "::1",
+            "-p",
+            "vpn",
+            "-n=eth1",
+            "-l",
+            "none",
+            "-a=camera",
+            "-d",
+            "-r",
+            "/b",
+            "--own",
+            "/new",
+            "app",
+        ]);
+        run.profile = None;
+        run.inherit(defaults);
+        run.validate().unwrap();
+        assert_eq!(run.out_if(), Some("eth1"));
+        assert!(run.via_ifs().is_empty());
+        assert_eq!(run.listen(), Listen::None);
+        assert!(run.camera() && !run.usb() && !run.askroot() && !run.x11());
+        assert_eq!(run.joining(), Joining::Detached);
+        assert_eq!(run.bind_args.len(), 1);
+        assert_eq!(run.bind_args[0].dir, "/b");
+        assert_eq!(run.own, ["/new"]);
+        let mut bad = parse_ok(&["-p", "offline", "--dns", "none", "app"]);
+        bad.profile = None;
+        bad.inherit(Cli::default());
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
     fn permissions_list() {
-        let o = parse_ok(&["-p", "camera,x11", "app"]);
+        let o = parse_ok(&["-a", "camera,x11", "app"]);
         assert!(o.camera() && o.x11());
-        let o = parse_ok(&["-p", "camera", "--permissions", "x11", "app"]);
+        let o = parse_ok(&["-a", "camera", "--allow", "x11", "app"]);
         assert!(o.camera() && o.x11());
-        let o = parse_ok(&["-p", "usb", "app"]);
+        let both = parse_ok(&["-a=usb,camera", "app"]);
+        assert!(both.camera() && both.usb());
+        let o = parse_ok(&["-a=usb", "app"]);
         assert!(o.usb() && !o.camera());
-        match parse_err(&["-p", "nfc", "app"]) {
+        match parse_err(&["-a", "nfc", "app"]) {
             CliError::Arguments(error) => {
                 assert!(
                     error.kind() == ErrorKind::InvalidValue
@@ -1268,7 +1419,7 @@ mod tests {
         // options in any order, repeated; long ones in full only
         let o = parse_ok(&["-l", "none", "-n", "app"]);
         assert!(o.net() && o.listen() == Listen::None);
-        let o = parse_ok(&["-p", "root", "-p", "usb,camera", "app"]);
+        let o = parse_ok(&["-a", "root", "-a", "usb,camera", "app"]);
         assert!(o.usb() && o.camera());
         assert_eq!(parse_ok(&["-d", "-d", "app"]).joining(), Joining::Detached);
         assert!(
@@ -1329,9 +1480,9 @@ mod tests {
             "8080",
             "-l",
             "5353/udp",
-            "-p",
+            "-a",
             "x11,camera",
-            "-p",
+            "-a",
             "root",
             "--root",
             "--snap",
@@ -1365,8 +1516,7 @@ mod tests {
             "-l",
             "5353/udp",
             "-x",
-            "-p",
-            "camera,root",
+            "-a=camera,root",
             "--root",
             "--snap",
             "--own",

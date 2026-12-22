@@ -1,6 +1,6 @@
 [package]
 name = "sandpad-askroot"
-description = "The pieces behind `sandpad -p root`: the sudo/pkexec shim inside the sandbox, the host dialog, and the server between them"
+description = "The pieces behind `sandpad -a root`: the sudo/pkexec shim inside the sandbox, the host dialog, and the server between them"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

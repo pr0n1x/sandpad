@@ -1,5 +1,5 @@
 //! The dialog: the prompt on stdin, `approve` or `deny` on stdout. Run by
-//! the `sandpad` process supervising a `-p root` sandbox, once per request.
+//! the `sandpad` process supervising a `-a root` sandbox, once per request.
 //! Closing the window denies.
 
 use std::io::{self, Read};

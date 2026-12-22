@@ -1,4 +1,4 @@
-//! `-p root`, the host side: the socket the shims inside reach the
+//! `-a root`, the host side: the socket the shims inside reach the
 //! `sandpad` process by, the bwrap arguments that put the socket and the
 //! shim binary into the sandbox, and the runner that executes an approved
 //! command as root in the sandbox. The protocol, the server and the
@@ -12,7 +12,7 @@
 //! pid namespace too. It then runs capability-less like everything in the
 //! sandbox, with the shim's descriptors, sudo's environment rules and
 //! `rootshim.so` preloaded as `--root` runs have it, over the box's
-//! `--root` view, which `-p root` mounts for the whole sandbox since the
+//! `--root` view, which `-a root` mounts for the whole sandbox since the
 //! plain view can't be written even by uid 0.
 
 use std::ffi::OsString;
@@ -27,11 +27,11 @@ use sandpad_askroot::{helper_binary, AskError, Request, Runner, Server, Stdio, S
 
 use crate::util::{gid, uid};
 
-/// How `-p root` fails: setting it up, which ends the run, or running an
+/// How `-a root` fails: setting it up, which ends the run, or running an
 /// approved command, which the server reports to the shim.
 #[derive(Debug, thiserror::Error)]
 pub enum RootError {
-    #[error("-p root")]
+    #[error("-a root")]
     Setup(#[from] AskError),
     #[error("fork")]
     Fork { source: io::Error },
