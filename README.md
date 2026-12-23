@@ -422,6 +422,10 @@ for `-p NAME` and `--save-profile NAME`.
       https://webrtc.github.io/samples/src/content/getusermedia/getdisplaymedia/
     ```
 
+    If Chrome aborts with a “SUID sandbox helper” error before the page
+    opens, see the [Chrome startup note](#notes). This can happen even
+    without `-a screencast`.
+
     An app can reuse an approval only within the same running sandbox
     and host portal connection. Sandpad matches the `--desktop` ID or,
     if omitted, the absolute launch path with symlinks preserved. A
@@ -773,8 +777,14 @@ with `-r`.
 
 - X11-only apps (symptom: `could not connect to display`, `Available
   platform plugins are: xcb`) need `-x`.
-- Electron/Chromium apps may need their own `--no-sandbox` flag; the outer
-  sandbox is still provided by bwrap.
+- **Chrome startup.** With `-n`, the box can show the host's root-owned
+  `chrome-sandbox` helper as owned by UID 65534. Chrome can reject it
+  even when the host permissions are correct. For a one-off test in a
+  disposable box, adding `--no-sandbox` after `google-chrome` can let it
+  start. This [disables Chromium's own process sandbox](https://chromium.googlesource.com/chromium/src/%2B/0e94f26e8/docs/linux_sandboxing.md).
+  Bubblewrap still isolates the box from the host. Avoid using this flag
+  for regular browsing. The same issue can affect other Chromium and
+  Electron apps.
 - The app binary's file capabilities (e.g. ping's `cap_net_raw=ep`), which
   `no_new_privs` would otherwise drop at exec, are mirrored into the sandbox
   as ambient capabilities — they apply only inside the sandbox's own
