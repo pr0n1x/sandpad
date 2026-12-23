@@ -1,3 +1,11 @@
+sandpad (0.7.0-1~ppa1~resolute1) resolute; urgency=medium
+
+  * Identify desktop launchers with --desktop and support %k in the editor.
+  * Add color picking, screenshots and screen sharing on the private bus.
+  * Allow persistent screencast restoration with an explicit grant.
+
+ -- Maxim Makarov <maxim.pronix@gmail.com>  Wed, 23 Dec 2026 23:47:19 +0700
+
 sandpad (0.6.0-1~ppa1~resolute1) resolute; urgency=medium
 
   * Add Docker socket proxying and bind path translation for trusted boxes.
