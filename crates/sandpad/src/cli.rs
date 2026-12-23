@@ -258,6 +258,8 @@ Known permissions:
   colorpick  pick a color through the desktop portal
   screenshot  interactive screenshots and color picking
   screenshot:noninteractive  also accept non-interactive requests
+  screencast  share a screen or window through the desktop portal
+  screencast:persistent  allow restoration across sandbox restarts
   docker   Docker API proxy with box bind paths. Trusted apps only,
            the daemon can control the host. Automatic for the
            system Docker CLI launched directly."
@@ -332,6 +334,9 @@ pub enum Permission {
     Screenshot,
     #[value(name = "screenshot:noninteractive")]
     ScreenshotNoninteractive,
+    Screencast,
+    #[value(name = "screencast:persistent")]
+    ScreencastPersistent,
 }
 
 /// One -l: `auto` and `none` replace what came before, port specs add up.
@@ -732,7 +737,33 @@ impl Cli {
         self.permits(Permission::ScreenshotNoninteractive)
     }
 
-    pub(crate) fn capture_grant(&self) -> Option<&'static str> {
+    pub fn screencast(&self) -> bool {
+        self.permits(Permission::Screencast) || self.persistent_screencast()
+    }
+
+    pub fn persistent_screencast(&self) -> bool {
+        self.permits(Permission::ScreencastPersistent)
+    }
+
+    pub(crate) fn portal(&self) -> bool {
+        self.colorpick() || self.screencast()
+    }
+
+    fn screencast_grant(&self) -> Option<&'static str> {
+        if self.persistent_screencast() {
+            Some("screencast:persistent")
+        } else {
+            self.screencast().then_some("screencast")
+        }
+    }
+
+    pub(crate) fn portal_grants(&self) -> impl Iterator<Item = &'static str> {
+        self.capture_grant()
+            .into_iter()
+            .chain(self.screencast_grant())
+    }
+
+    fn capture_grant(&self) -> Option<&'static str> {
         if self.noninteractive() {
             Some("screenshot:noninteractive")
         } else if self.screenshot() {
@@ -765,7 +796,7 @@ impl Cli {
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
-        .chain(self.capture_grant())
+        .chain(self.portal_grants())
         .collect()
     }
 
@@ -1325,6 +1356,22 @@ mod tests {
         assert_eq!(opts.grants(), ["screenshot:noninteractive"]);
         assert_eq!(
             parse_err(&["-a", "screenshot:silent", "app"]).exit_status_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn screencast_grants_are_independent_of_screenshots() {
+        let transient = parse_ok(&["-a=screencast", "app"]);
+        assert!(transient.screencast() && !transient.persistent_screencast());
+        assert!(!transient.colorpick());
+        let all = parse_ok(&[
+            "-a=screencast:persistent,screenshot,screencast,colorpick",
+            "app",
+        ]);
+        assert_eq!(all.grants(), ["screenshot", "screencast:persistent"]);
+        assert_eq!(
+            parse_err(&["-a=screencast:always", "app"]).exit_status_code(),
             2
         );
     }

@@ -3,6 +3,7 @@
 
 use super::host::{Host, Peer};
 use super::screenshot::View;
+use super::{screencast, Grants};
 use super::{Application, Error, Launches, DESTINATION, OBJECT};
 use crate::util::warn;
 use futures_lite::StreamExt;
@@ -20,23 +21,27 @@ const SCREENSHOT: &str = "org.freedesktop.portal.Screenshot";
 /// Responses and Close are scoped to a request object.
 const REQUEST: &str = "org.freedesktop.portal.Request";
 /// Apps use this portal error to distinguish policy from host failures.
-const DENIED: &str = "org.freedesktop.portal.Error.NotAllowed";
+pub(super) const DENIED: &str = "org.freedesktop.portal.Error.NotAllowed";
 /// A failed host handshake leaves the local endpoint usable.
-const FAILED: &str = "org.freedesktop.portal.Error.Failed";
+pub(super) const FAILED: &str = "org.freedesktop.portal.Error.Failed";
 /// Version 2 introduced PickColor.
 const VERSION: u32 = 2;
 /// A non-cancellation failure in the portal Response protocol.
-const FAILURE: u32 = 2;
+pub(super) const FAILURE: u32 = 2;
 /// Bound concurrent dialogs and their associated bus subscriptions.
-const MAX_REQUESTS: usize = 32;
+pub(super) const MAX_REQUESTS: usize = 32;
 
-type Options = HashMap<String, OwnedValue>;
-type Key = (String, String);
+pub(super) type Options = HashMap<String, OwnedValue>;
+pub(super) type Key = (String, String);
+
+pub(super) type Pending = HashMap<Key, oneshot::Sender<()>>;
 
 pub(super) struct Requests {
+    colorpick: bool,
+    casts: Option<screencast::Sessions>,
     bus: Connection,
     host: Arc<Mutex<Host>>,
-    pending: HashMap<Key, oneshot::Sender<()>>,
+    pending: Pending,
     files: Option<Arc<View>>,
 }
 
@@ -55,7 +60,7 @@ pub(super) async fn watch_names(bus: &Connection, name: Option<&str>) -> Result<
     Ok(())
 }
 
-fn ownership_change(message: &Message) -> Option<(String, String, String)> {
+pub(super) fn ownership_change(message: &Message) -> Option<(String, String, String)> {
     let header = message.header();
     if message.message_type() == Type::Signal
         && header.sender()?.as_str() == "org.freedesktop.DBus"
@@ -68,11 +73,21 @@ fn ownership_change(message: &Message) -> Option<(String, String, String)> {
 }
 
 impl Requests {
-    pub(super) async fn new(bus: Connection, files: Option<View>) -> Result<Self, Error> {
+    pub(super) async fn new(
+        bus: Connection,
+        grants: Grants,
+        files: Option<View>,
+    ) -> Result<Self, Error> {
         watch_names(&bus, None).await?;
+        let host = Arc::default();
+        let casts = grants
+            .screencast
+            .then(|| screencast::Sessions::new(bus.clone(), Arc::clone(&host), grants.persistent));
         Ok(Self {
+            colorpick: grants.colorpick,
+            casts,
             bus,
-            host: Arc::default(),
+            host,
             pending: HashMap::new(),
             files: files.map(Arc::new),
         })
@@ -87,6 +102,9 @@ impl Requests {
         if let Some((name, old, new)) = ownership_change(&message) {
             if name == old && new.is_empty() {
                 self.pending.retain(|(sender, _), _| sender != &name);
+                if let Some(casts) = &mut self.casts {
+                    casts.disconnect(&name);
+                }
             }
             return Ok(());
         }
@@ -126,20 +144,39 @@ impl Requests {
             }
             return Ok(denied().await?);
         }
+        if (interface, member) == (screencast::SESSION, "Close")
+            && message.body().deserialize::<()>().is_ok()
+            && self
+                .casts
+                .as_mut()
+                .is_some_and(|casts| casts.close(sender.as_str(), path))
+        {
+            return Ok(self.bus.reply(&header, &()).await?);
+        }
         if path != OBJECT {
             return Ok(denied().await?);
         }
+        if let Some(casts) = &mut self.casts {
+            if casts
+                .dispatch(&message, interface, member, launches, &mut self.pending)
+                .await?
+            {
+                return Ok(());
+            }
+        }
         match (interface, member) {
             ("org.freedesktop.DBus.Properties", "Get")
-                if matches!(
-                    message.body().deserialize::<(&str, &str)>(),
-                    Ok((SCREENSHOT, "version"))
-                ) =>
+                if self.colorpick
+                    && matches!(
+                        message.body().deserialize::<(&str, &str)>(),
+                        Ok((SCREENSHOT, "version"))
+                    ) =>
             {
                 return Ok(self.bus.reply(&header, &Value::from(VERSION)).await?);
             }
             ("org.freedesktop.DBus.Properties", "GetAll")
-                if matches!(message.body().deserialize::<&str>(), Ok(SCREENSHOT)) =>
+                if self.colorpick
+                    && matches!(message.body().deserialize::<&str>(), Ok(SCREENSHOT)) =>
             {
                 return Ok(self
                     .bus
@@ -149,14 +186,21 @@ impl Requests {
             ("org.freedesktop.DBus.Introspectable", "Introspect")
                 if message.body().deserialize::<()>().is_ok() =>
             {
-                let xml = if self.files.is_some() {
-                    include_str!("screenshot.xml")
-                } else {
-                    include_str!("picker.xml")
-                };
+                let mut xml = String::from("<node>\n");
+                if self.colorpick {
+                    xml.push_str(if self.files.is_some() {
+                        include_str!("screenshot.xml")
+                    } else {
+                        include_str!("picker.xml")
+                    });
+                }
+                if self.casts.is_some() {
+                    xml.push_str(include_str!("screencast.xml"));
+                }
+                xml.push_str("</node>");
                 return Ok(self.bus.reply(&header, &xml).await?);
             }
-            (SCREENSHOT, "PickColor" | "Screenshot") => (),
+            (SCREENSHOT, "PickColor" | "Screenshot") if self.colorpick => (),
             _ => return Ok(denied().await?),
         }
         let Ok((parent, mut options)) = message.body().deserialize::<(String, Options)>() else {
@@ -165,19 +209,8 @@ impl Requests {
         let Some(capture) = Capture::parse(member, &mut options, self.files.as_ref()) else {
             return Ok(denied().await?);
         };
-        let token = match options.remove("handle_token") {
-            None => nonce()?,
-            Some(value) => match String::try_from(value) {
-                Ok(token)
-                    if !token.is_empty()
-                        && token
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
-                {
-                    token
-                }
-                _ => return Ok(denied().await?),
-            },
+        let Some(token) = take_token(&mut options, "handle_token")? else {
+            return Ok(denied().await?);
         };
         let path = handle(sender.as_str(), &token);
         let key = (sender.to_string(), path.clone());
@@ -187,14 +220,7 @@ impl Requests {
         {
             return Ok(denied().await?);
         }
-        let credentials = DBusProxy::new(&self.bus)
-            .await?
-            .get_connection_credentials(sender.clone().into())
-            .await;
-        let Ok(credentials) = credentials else {
-            return Ok(denied().await?);
-        };
-        let Ok(app) = launches.identify(credentials.process_fd().map(AsFd::as_fd)) else {
+        let Some(app) = caller(&self.bus, &message, launches).await? else {
             return Ok(denied().await?);
         };
         let (cancel, closed) = oneshot::channel();
@@ -203,7 +229,7 @@ impl Requests {
             capture,
             bus: self.bus.clone(),
             host: self.host.clone(),
-            app: app.clone(),
+            app,
             path,
             parent,
         };
@@ -216,15 +242,51 @@ impl Requests {
     }
 }
 
-fn nonce() -> Result<String, Error> {
+pub(super) async fn caller(
+    bus: &Connection,
+    message: &Message,
+    launches: &Launches,
+) -> Result<Option<Application>, Error> {
+    let header = message.header();
+    let sender = header.sender().ok_or(Error::Peer)?;
+    let Ok(credentials) = DBusProxy::new(bus)
+        .await?
+        .get_connection_credentials(sender.clone().into())
+        .await
+    else {
+        return Ok(None);
+    };
+    Ok(launches
+        .identify(credentials.process_fd().map(AsFd::as_fd))
+        .ok()
+        .cloned())
+}
+
+pub(super) fn take_token(options: &mut Options, key: &str) -> Result<Option<String>, Error> {
+    match options.remove(key) {
+        None => Ok(Some(nonce()?)),
+        Some(value) => Ok(String::try_from(value).ok().filter(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })),
+    }
+}
+
+pub(super) fn nonce() -> Result<String, Error> {
     Ok(std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
         .replace('-', ""))
 }
 
-fn handle(sender: &str, token: &str) -> String {
+pub(super) fn handle(sender: &str, token: &str) -> String {
+    object_path("request", sender, token)
+}
+
+pub(super) fn object_path(kind: &str, sender: &str, token: &str) -> String {
     let name = sender.trim_start_matches(':').replace('.', "_");
-    format!("{OBJECT}/request/{name}/{token}")
+    format!("{OBJECT}/{kind}/{name}/{token}")
 }
 
 enum Capture {
@@ -313,7 +375,7 @@ struct CaptureRequest {
     parent: String,
 }
 
-struct Dialog {
+pub(super) struct Dialog {
     peer: Peer,
     path: OwnedObjectPath,
     messages: MessageStream,
@@ -337,17 +399,7 @@ impl CaptureRequest {
                 &(&self.parent, options),
             )
             .await?;
-        super::host::peer_reply(&result, &peer.owner)?;
-        let path: OwnedObjectPath = result.body().deserialize()?;
-        let name = peer.bus.unique_name().ok_or(Error::Peer)?;
-        if path.as_str() != handle(name.as_str(), &token) {
-            return Err(Error::Response);
-        }
-        Ok(Dialog {
-            peer,
-            path,
-            messages,
-        })
+        Dialog::from_reply(peer, messages, result, &token)
     }
 
     async fn run(self, message: Message, closed: oneshot::Receiver<()>) -> Result<(), Error> {
@@ -392,7 +444,26 @@ impl CaptureRequest {
 }
 
 impl Dialog {
-    async fn close(self) -> Result<(), Error> {
+    pub(super) fn from_reply(
+        peer: Peer,
+        messages: MessageStream,
+        result: Message,
+        token: &str,
+    ) -> Result<Self, Error> {
+        super::host::peer_reply(&result, &peer.owner)?;
+        let path: OwnedObjectPath = result.body().deserialize()?;
+        let name = peer.bus.unique_name().ok_or(Error::Peer)?;
+        if path.as_str() != handle(name.as_str(), token) {
+            return Err(Error::Response);
+        }
+        Ok(Self {
+            peer,
+            path,
+            messages,
+        })
+    }
+
+    pub(super) async fn close(self) -> Result<(), Error> {
         self.peer
             .bus
             .call_method(
@@ -407,6 +478,15 @@ impl Dialog {
     }
 
     async fn response(&mut self, capture: &Capture) -> Result<(u32, Options), Error> {
+        let (status, results) = self.receive().await?;
+        if status == 0 {
+            Ok((status, capture.result(results).await?))
+        } else {
+            Ok((status, results))
+        }
+    }
+
+    pub(super) async fn receive(&mut self) -> Result<(u32, Options), Error> {
         while let Some(message) = self.messages.next().await {
             let message = message?;
             if let Some((name, old, _new)) = ownership_change(&message) {
@@ -432,7 +512,7 @@ impl Dialog {
             if status != 0 {
                 return Ok((status.min(FAILURE), Options::new()));
             }
-            return Ok((0, capture.result(results).await?));
+            return Ok((0, results));
         }
         Err(Error::Disconnected)
     }

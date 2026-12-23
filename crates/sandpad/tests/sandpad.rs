@@ -2881,6 +2881,7 @@ fn portal_capture_filters_private_clients_and_recovers_on_a_mock_bus() {
         .arg(&s.dir)
         .arg(include_str!("portal_client.py"))
         .arg(include_str!("screenshot_client.py"))
+        .arg(include_str!("screencast_client.py"))
         .arg(GONE_TIMEOUT.as_secs().to_string())
         .spawn()
         .unwrap();

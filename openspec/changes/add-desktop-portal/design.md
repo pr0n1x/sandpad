@@ -58,13 +58,16 @@ Registry.Register only for explicit IDs and before other portal calls.
 Discard failed connections. On host loss fail pending requests, invalidate
 dead handles and transient state and reconnect on later demand.
 
-### Session handling (D12–D17)
+### Session handling (D12–D17, D24)
 
 Track active requests and sessions by private client independently of host
 connection lifetime. Relay CreateSession, SelectSources, Start and
 OpenPipeWireRemote and handle Request.Close and Session.Close. On disconnect
 cancel outstanding work and close that client's live sessions. Keep the
 host peer needed for transient restoration across private client restarts.
+Watch service ownership across idle periods. Serialize each session's calls
+on its own worker. Accept only one connected Unix stream socket from the
+pinned peer for OpenPipeWireRemote.
 
 Cap transient requests to mode 1. Track issued tokens in memory per identity,
 reserve a token during use, consume it and record only the replacement

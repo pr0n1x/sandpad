@@ -5,6 +5,7 @@ mod control;
 mod host;
 mod identity;
 mod request;
+mod screencast;
 mod screenshot;
 pub(crate) use screenshot::Files;
 
@@ -68,7 +69,25 @@ pub enum Error {
     Copy(#[from] tokio::task::JoinError),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Grants {
+    colorpick: bool,
+    screencast: bool,
+    persistent: bool,
+}
+
+impl Grants {
+    pub(crate) fn from_cli(options: &crate::cli::Cli) -> Self {
+        Self {
+            colorpick: options.colorpick(),
+            screencast: options.screencast(),
+            persistent: options.persistent_screencast(),
+        }
+    }
+}
+
 pub(crate) struct Bridge {
+    grants: Grants,
     bus: bus::Prepared,
     files: Option<Files>,
     control: UnixListener,
@@ -79,6 +98,7 @@ impl Bridge {
     pub(crate) fn bind(
         runtime: &Path,
         initial: Option<Application>,
+        grants: Grants,
         files: Option<Files>,
         root: bool,
         args: &mut Vec<OsString>,
@@ -92,6 +112,7 @@ impl Bridge {
         let bus = bus::Prepared::bind(runtime, root, args)?;
         Ok(Self {
             bus,
+            grants,
             files,
             control,
             launches,
@@ -113,7 +134,8 @@ impl Bridge {
             .name("sandpad-portal".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let setup = Endpoint::new(&bus, self.control, self.launches, files);
+                    let setup =
+                        Endpoint::new(&bus, self.control, self.launches, self.grants, files);
                     let endpoint = match bounded(setup).await {
                         Ok(endpoint) => endpoint,
                         Err(error) => {
@@ -174,11 +196,12 @@ impl Endpoint {
         bus: &bus::Bus,
         listener: UnixListener,
         launches: Launches,
+        grants: Grants,
         files: Option<screenshot::View>,
     ) -> Result<Self, Error> {
         let control = tokio::net::UnixListener::from_std(listener)?;
         let (connection, messages) = bus.reserve().await?;
-        let requests = request::Requests::new(connection, files).await?;
+        let requests = request::Requests::new(connection, grants, files).await?;
         Ok(Self {
             control,
             messages,

@@ -1,6 +1,7 @@
 """A mock portal on a throwaway host bus, never the desktop session."""
 import os
 import select
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import dbus.service
 from gi.repository import GLib
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-launcher, root, client, screenshot_client, limit = sys.argv[1:]
+launcher, root, client, screenshot_client, cast_client, limit = sys.argv[1:]
 timeout = int(limit)
 service = 'org.freedesktop.portal.Desktop'
 path = '/org/freedesktop/portal/desktop'
@@ -20,7 +21,105 @@ registered, calls, pending = {}, [], {}
 closed = threading.Event()
 
 
+cast = 'org.freedesktop.portal.ScreenCast'
+session = 'org.freedesktop.portal.Session'
+sessions, selections = {}, []
+session_closed = threading.Event()
+
+
+def respond(connection, sender, options, result, status=0):
+    handle = path + '/request/' + sender[1:].replace('.', '_') + '/' + options['handle_token']
+    signal = dbus.lowlevel.SignalMessage(handle, request, 'Response')
+    signal.set_destination(sender)
+    signal.append(status, result, signature='ua{sv}')
+    connection.send_message(signal)
+    return handle
+
+
+class SessionClose(dbus.service.FallbackObject):
+    @dbus.service.method(session, in_signature='', out_signature='',
+                         path_keyword='handle', sender_keyword='sender')
+    def Close(self, handle=None, sender=None):
+        if handle not in sessions:
+            raise dbus.exceptions.DBusException('closed', name='org.freedesktop.DBus.Error.UnknownObject')
+        assert sessions.pop(handle)[0] == sender
+        session_closed.set()
+
+
 class Mock(dbus.service.FallbackObject):
+    @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s',
+                         out_signature='a{sv}')
+    def GetAll(self, name):
+        assert name == cast
+        return {'version': dbus.UInt32(5), 'AvailableSourceTypes': dbus.UInt32(3),
+                'AvailableCursorModes': dbus.UInt32(7), 'private': True}
+
+    @dbus.service.method(cast, in_signature='a{sv}', out_signature='o',
+                         sender_keyword='sender', connection_keyword='connection')
+    def CreateSession(self, options, sender=None, connection=None):
+        token = options['session_handle_token']
+        assert token != 'local'
+        remote = path + '/session/' + sender[1:].replace('.', '_') + '/' + token
+        sessions[remote] = (sender, None)
+        return respond(connection, sender, options, {'session_handle': remote})
+
+    @dbus.service.method(cast, in_signature='oa{sv}', out_signature='o',
+                         sender_keyword='sender', connection_keyword='connection')
+    def SelectSources(self, remote, options, sender=None, connection=None):
+        assert sessions[remote][0] == sender
+        assert options['types'] == 3 and not options['multiple'] and options['cursor_mode'] == 2
+        selections.append((options.get('persist_mode'), options.get('restore_token')))
+        return respond(connection, sender, options, {})
+
+    @dbus.service.method(cast, in_signature='osa{sv}', out_signature='o',
+                         sender_keyword='sender', connection_keyword='connection')
+    def Start(self, remote, mode, options, sender=None, connection=None):
+        assert sessions[remote][0] == sender
+        sessions[remote] = (sender, mode)
+        if mode == 'dismiss':
+            handle = respond(connection, sender, options, {'private': True}, status=1)
+            sessions.pop(remote)
+            signal = dbus.lowlevel.SignalMessage(remote, session, 'Closed')
+            signal.set_destination(sender)
+            signal.append({}, signature='a{sv}')
+            connection.send_message(signal)
+            session_closed.set()
+            return handle
+        if mode == 'cancel':
+            handle = path + '/request/' + sender[1:].replace('.', '_') + '/' + options['handle_token']
+            pending[handle] = sender
+            return handle
+        streams = dbus.Array([(42, {'size': (640, 480), 'source_type': dbus.UInt32(1),
+                                    'private': 'secret'})], signature='(ua{sv})')
+        return respond(connection, sender, options, {'streams': streams, 'private': True,
+                                                     'restore_token': 'issued_' + mode})
+
+    @dbus.service.method(cast, in_signature='oa{sv}', out_signature='h',
+                         sender_keyword='sender', connection_keyword='connection')
+    def OpenPipeWireRemote(self, remote, options, sender=None, connection=None):
+        owner, mode = sessions[remote]
+        assert owner == sender and not options
+        if mode == 'invalid_fd':
+            with open('/dev/null', 'rb') as file:
+                return dbus.types.UnixFd(file.fileno())
+        if mode in ('host_close', 'lost'):
+            def stop():
+                sessions.pop(remote)
+                if mode == 'lost':
+                    connection.release_name(service)
+                else:
+                    signal = dbus.lowlevel.SignalMessage(remote, session, 'Closed')
+                    signal.set_destination(sender)
+                    signal.append({}, signature='a{sv}')
+                    connection.send_message(signal)
+                session_closed.set()
+                return False
+            GLib.idle_add(stop)
+        writer, reader = socket.socketpair()
+        with writer, reader:
+            writer.sendall(b'ok')
+            return dbus.types.UnixFd(reader.fileno())
+
     @dbus.service.method('org.freedesktop.host.portal.Registry', in_signature='sa{sv}',
                          out_signature='', sender_keyword='sender')
     def Register(self, app, options, sender=None):
@@ -80,6 +179,7 @@ class Mock(dbus.service.FallbackObject):
 def serve():
     bus = dbus.SessionBus(private=True)
     obj = Mock(bus, path)
+    obj.session_close = SessionClose(bus, path + "/session")
     assert bus.request_name(service) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
     return bus, obj
 
@@ -149,18 +249,60 @@ try:
     assert calls[-1][1] != calls[0][1] and calls[-1][2] == 'original'
     # Different spellings of the same grant share a named sandbox.
     named = [launcher, '-b', root + '/screens', '-z', 'same', '-a']
-    holding = subprocess.Popen(named + ['screenshot,colorpick', 'sh', '-c',
+    holding = subprocess.Popen(named + ['screenshot,colorpick,screencast', 'sh', '-c',
                                         'echo ready; read end'], env=environment,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         assert select.select([holding.stdout], [], [], timeout)[0]
         assert holding.stdout.readline() == b'ready\n'
-        subprocess.run(named + ['screenshot', 'true'], env=environment, timeout=timeout, check=True)
-        stronger = subprocess.run(named + ['screenshot:noninteractive', 'true'],
+        subprocess.run(named + ['screenshot,screencast', 'true'], env=environment, timeout=timeout, check=True)
+        stronger = subprocess.run(named + ['screenshot:noninteractive,screencast', 'true'],
                                   env=environment, timeout=timeout, capture_output=True)
         assert stronger.returncode and b'screenshot:noninteractive' in stronger.stderr
+        persistent = subprocess.run(named + ['screenshot,screencast:persistent', 'true'],
+                                    env=environment, timeout=timeout, capture_output=True)
+        assert persistent.returncode and b'screencast:persistent' in persistent.stderr
     finally:
         holding.communicate(b'end\n', timeout=timeout)
+    def share(mode, token='', expected=None, persist=1, app='browser', grant='screencast'):
+        session_closed.clear()
+        before = len(selections)
+        args = [launcher, '-b', root + '/share', '-a', grant, '--desktop', app + '.desktop']
+        subprocess.run(args + ['/usr/bin/python3', '-c', cast_client, limit, mode, token],
+                       env=environment, timeout=timeout * 2, check=True)
+        assert selections[before:] == [(persist, expected)], (mode, selections)
+        assert session_closed.wait(timeout) and not sessions, mode
+
+    running = subprocess.Popen([launcher, '-b', root + '/share', '-a', 'screencast',
+                                'sh', '-c', 'echo ready; read end'], env=environment,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert select.select([running.stdout], [], [], timeout)[0]
+        assert running.stdout.readline() == b'ready\n'
+        share('disconnect', 'foreign')
+        share('other', 'issued_disconnect', app='other')
+        share('restored', 'issued_disconnect', 'issued_disconnect')
+        share('replay', 'issued_disconnect')
+        share('rotated', 'issued_restored', 'issued_restored')
+        share('zero', persist=0)
+        share('omitted', persist=None)
+        share('dismiss')
+        share('cancel')
+        assert not pending
+        share('invalid_fd')
+        share('host_close')
+        # Even the same bus peer acquiring the service again starts a fresh scope.
+        host.release_name(service)
+        host.request_name(service)
+        share('reacquired', 'issued_host_close')
+        share('lost')
+        lost_host = host, mock
+        host, mock = serve()
+        share('after_loss', 'issued_lost')
+    finally:
+        running.communicate(b'end\n', timeout=timeout)
+    share('fresh_box', 'issued_after_loss')
+    share('persistent', 'previous', 'previous', 2, grant='screencast:persistent,screencast')
     for mode, grant in [('interactive', 'screenshot,colorpick'), ('noninteractive', 'screenshot:noninteractive')]:
         args = [launcher, '-s', '-a', grant, '-b', root + '/screens', '-r', str(home / 'alias')]
         subprocess.run(args + ['/usr/bin/python3', '-c', screenshot_client, limit, mode],

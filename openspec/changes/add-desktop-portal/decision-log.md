@@ -206,3 +206,12 @@
 - **Decision:** Pin the init process directory before release, inspect its mounted root through openat2, and compare readable device and inode pairs. Resolve private destinations through directory descriptors, excluding symlinks and mount crossings. Copy into O_TMPFILE and use linkat to publish an unused name.
 - **Alternatives:** Path prefixes miss shadowing. A named temporary file in a directory controlled by an app can be moved or replaced during a copy.
 - **Consequences:** Private copies require a filesystem supporting O_TMPFILE and hard links. Refuse an unsafe destination or unsupported filesystem. The original host file and existing destination names stay intact.
+
+## D24 (2026-12-23) — Separate live screencast sessions from restoration state
+
+- **Status:** accepted
+- **Decided by:** agent (assumption, confirm at review)
+- **Question:** How can a restarted app restore a selection while losing access to its old stream?
+- **Decision:** Give each private session a worker bound to its creating connection. Keep transient tokens with the registered host peer and invalidate that scope on loss of service ownership, even between requests. Accept a single connected Unix stream socket for OpenPipeWireRemote.
+- **Alternatives:** A connection per session loses transient approvals when a client restarts. A shared session per identity lets another client use an active stream.
+- **Consequences:** Dialogs can run independently. A disconnect ends that client's sessions. The host portal remains responsible for restricting the PipeWire remote to approved sources.

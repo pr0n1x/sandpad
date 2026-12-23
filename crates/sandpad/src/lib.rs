@@ -115,7 +115,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         profiles.save(&name, &opts)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if opts.colorpick() && !opts.cmd.is_empty() {
+    if opts.portal() && !opts.cmd.is_empty() {
         portal::enter().map_err(portal::Error::from)?;
     }
     let bound = opts.binds()?;
@@ -255,7 +255,7 @@ pub fn run() -> Result<ExitCode, RunError> {
 
     let identity = invoked
         .as_deref()
-        .filter(|_| opts.colorpick())
+        .filter(|_| opts.portal())
         .map(|path| portal::Application::from_launch(&opts, path))
         .transpose()
         .map_err(portal::Error::from)?;
@@ -708,7 +708,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.root, "--root");
         flag(snap, "--snap");
         flag(opts.askroot(), "-a root");
-        if let Some(grant) = opts.capture_grant() {
+        for grant in opts.portal_grants() {
             flag(true, &format!("-a {grant}"));
         }
         if let Some(socket) = &docker_socket {
@@ -942,6 +942,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             portal::Bridge::bind(
                 &runtime,
                 keep.is_none().then_some(app),
+                portal::Grants::from_cli(&opts),
                 opts.screenshot()
                     .then(|| portal::Files::new(&home, &bx.home, &bound, opts.noninteractive())),
                 opts.root,

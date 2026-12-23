@@ -1,4 +1,3 @@
-<node>
   <interface name="org.freedesktop.portal.Screenshot">
     <property name="version" type="u" access="read"/>
     <method name="PickColor">
@@ -7,4 +6,3 @@
       <arg type="o" name="handle" direction="out"/>
     </method>
   </interface>
-</node>

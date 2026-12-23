@@ -2,27 +2,38 @@
 //! Calls use its unique name so a replacement cannot inherit registration.
 
 use super::{Application, Error, DESTINATION, OBJECT, SETUP_TIMEOUT};
-use std::collections::HashMap;
+use futures_lite::StreamExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::{oneshot, Mutex};
 use zbus::fdo::DBusProxy;
 use zbus::names::OwnedUniqueName;
-use zbus::Connection;
+use zbus::{Connection, MessageStream};
 
 #[derive(Clone)]
 pub(super) struct Peer {
     pub bus: Connection,
     pub owner: OwnedUniqueName,
+    /// Reconnecting after portal loss also starts a new transient scope.
+    pub tokens: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
 pub(super) struct Host {
-    peers: HashMap<Application, Peer>,
+    peers: HashMap<Application, CachedPeer>,
+}
+
+struct CachedPeer {
+    peer: Peer,
+    lifetime: oneshot::Sender<()>,
 }
 
 impl Host {
     pub(super) async fn peer(&mut self, app: &Application) -> Result<Peer, Error> {
-        if let Some(peer) = self.peers.get(app) {
+        if let Some(CachedPeer { peer, lifetime }) = self.peers.get(app) {
             if !peer.bus.is_closed()
                 && matches!(peer.current_owner().await, Ok(owner) if owner == peer.owner)
+                && !lifetime.is_closed()
             {
                 return Ok(peer.clone());
             }
@@ -33,6 +44,7 @@ impl Host {
             .build()
             .await?;
         super::request::watch_names(&bus, Some(DESTINATION)).await?;
+        let mut events = MessageStream::from(&bus);
         let proxy = DBusProxy::new(&bus).await?;
         let owner = match proxy.get_name_owner(DESTINATION.try_into()?).await {
             Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
@@ -61,8 +73,37 @@ impl Host {
             peer_reply(&response, &owner)?;
             response.body().deserialize::<()>()?;
         }
-        let peer = Peer { bus, owner };
-        self.peers.insert(app.clone(), peer.clone());
+        let peer = Peer {
+            bus,
+            owner,
+            tokens: Arc::default(),
+        };
+        // The same connection may release and reclaim the portal name
+        // between two requests. That also ends the registration and tokens.
+        let (lifetime, mut dropped) = oneshot::channel();
+        let registered = peer.owner.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut dropped => break,
+                    event = events.next() => {
+                        let Some(Ok(message)) = event else { break };
+                        if let Some((name, old, _)) = super::request::ownership_change(&message) {
+                            if name == DESTINATION && old == registered.as_str() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        self.peers.insert(
+            app.clone(),
+            CachedPeer {
+                peer: peer.clone(),
+                lifetime,
+            },
+        );
         Ok(peer)
     }
 }

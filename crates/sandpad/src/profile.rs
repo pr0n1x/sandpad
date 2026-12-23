@@ -383,6 +383,18 @@ mod tests {
     }
 
     #[test]
+    fn profiles_save_both_capture_families_independently() {
+        let doc = r#"allow = ["screencast:persistent", "screencast", "screenshot"]"#
+            .parse::<DocumentMut>()
+            .unwrap();
+        let opts = settings("work", doc.as_table()).unwrap();
+        assert_eq!(
+            profile_table(&opts)["allow"].to_string(),
+            r#"["screenshot", "screencast:persistent"]"#
+        );
+    }
+
+    #[test]
     fn allow_strings_and_arrays_grant_the_same_access() {
         for (string, array) in [
             (r#""camera""#, r#"["camera"]"#),

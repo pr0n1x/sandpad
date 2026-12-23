@@ -379,6 +379,8 @@ for `-p NAME` and `--save-profile NAME`.
   - `x11` — same as `-x`.
   - `colorpick` — let apps ask the desktop to select a pixel and return
     its RGB color through `org.freedesktop.portal.Screenshot.PickColor`.
+    Try the [EyeDropper demo](https://georapbox.github.io/eye-dropper-element/)
+    in Chrome on Wayland and pick a color outside the browser window.
     The grant covers every process in that sandbox. It gives
     no access to screenshots, screen sharing or other host services.
     The sandbox can start while the host portal is offline. A failed
@@ -393,6 +395,9 @@ for `-p NAME` and `--save-profile NAME`.
     sharing. Profiles and sandbox matching use the strongest requested
     level, so `-a screenshot,colorpick` and `-a screenshot` are equivalent.
 
+    Use a native portal client to test screenshot requests and the
+    returned file path.
+
     If the app can already read the captured file, even over a read-only
     share, it receives the corresponding path in the sandbox. Otherwise
     Sandpad copies it, preserving paths under the home directory or
@@ -403,6 +408,31 @@ for `-p NAME` and `--save-profile NAME`.
     The original stays on the host. Existing files are kept and a collision
     produces `shot (1).png`, `shot (2).png` and so on. A copy fails if
     its destination would cross a symlink or another mount.
+  - `screencast` — let apps request a screen or window from the desktop
+    and receive the approved PipeWire stream. The session ends when its
+    D-Bus client disconnects. This grant does not allow screenshots, color
+    picking or remote control.
+
+    To try the [WebRTC screen sharing demo](https://webrtc.github.io/samples/src/content/getusermedia/getdisplaymedia/),
+    run Chrome on Wayland and choose a window or screen. Sharing a browser
+    tab can bypass the desktop picker.
+
+    ```sh
+    sandpad -b portal-test -n -a screencast google-chrome --ozone-platform=wayland \
+      https://webrtc.github.io/samples/src/content/getusermedia/getdisplaymedia/
+    ```
+
+    An app can reuse an approval only within the same running sandbox
+    and host portal connection. Sandpad matches the `--desktop` ID or,
+    if omitted, the absolute launch path with symlinks preserved. A
+    replacement token supersedes the one used. An unknown token leads
+    to a fresh selection request.
+  - `screencast:persistent` — allow the app to ask the host to restore a
+    selection across sandbox restarts. The app supplies the token and
+    the host decides whether to accept it. Sandpad keeps no token file.
+    Neither grant enables restoration unless the app requests it.
+    Profiles and joins use the strongest requested screencast grant,
+    independently of the screenshot grant.
   - `docker` — give all processes in the sandbox access to the
     [Docker API](#docker-access) through a socket proxy that maps bind
     sources. **Trusted apps only.** A rootful daemon can control the host.
@@ -723,6 +753,7 @@ with `-r`.
   The desktop portal must support the requested method. Explicit
   `--desktop` IDs also need the portal Registry interface. Screenshot
   copies need a filesystem supporting `O_TMPFILE` and hard links.
+  Screen sharing needs a ScreenCast portal backend and PipeWire.
 - `passt` (`apt install passt`) — only for `-n`/`--net`. No AppArmor setup
   needed: pasta only attaches to the netns bwrap already created, and joining
   an existing namespace isn't gated by the Ubuntu userns restriction.

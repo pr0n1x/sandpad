@@ -181,6 +181,8 @@ pub struct Draft {
     pub colorpick: bool,
     pub screenshot: bool,
     pub noninteractive: bool,
+    pub screencast: bool,
+    pub persistent_screencast: bool,
     pub root: bool,
     pub snap: bool,
     /// --own paths: no field of their own yet, kept as the launcher has them
@@ -413,6 +415,8 @@ impl Draft {
             colorpick: false,
             screenshot: false,
             noninteractive: false,
+            screencast: false,
+            persistent_screencast: false,
             root: false,
             snap: false,
             own: Vec::new(),
@@ -500,6 +504,8 @@ impl Draft {
         self.colorpick = o.colorpick();
         self.screenshot = o.screenshot();
         self.noninteractive = o.noninteractive();
+        self.screencast = o.screencast();
+        self.persistent_screencast = o.persistent_screencast();
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
@@ -650,6 +656,11 @@ impl Draft {
                 Permission::Screenshot,
             ),
             (self.noninteractive, Permission::ScreenshotNoninteractive),
+            (
+                self.screencast && !self.persistent_screencast,
+                Permission::Screencast,
+            ),
+            (self.persistent_screencast, Permission::ScreencastPersistent),
         ]
         .iter()
         .filter_map(|(on, permission)| on.then_some(*permission))
@@ -1395,6 +1406,36 @@ impl Draft {
                                 if v {
                                     d.screenshot = true;
                                     d.colorpick = true;
+                                }
+                            },
+                        )),
+                ))
+                .child(row(
+                    "Screen sharing",
+                    h_flex()
+                        .items_center()
+                        .gap_4()
+                        .child(check(
+                            "screencast",
+                            "Share a screen or window",
+                            self.screencast,
+                            cx,
+                            |d, v| {
+                                d.screencast = v;
+                                if !v {
+                                    d.persistent_screencast = false;
+                                }
+                            },
+                        ))
+                        .child(check(
+                            "persistent-screencast",
+                            "Allow restoration across restarts",
+                            self.persistent_screencast,
+                            cx,
+                            |d, v| {
+                                d.persistent_screencast = v;
+                                if v {
+                                    d.screencast = true;
                                 }
                             },
                         )),

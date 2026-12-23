@@ -72,7 +72,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/profile.rs         named options, confirmation and atomic file replacement
-  src/portal/            private portal bus, launch attribution, host peers and screenshot handling
+  src/portal/            private portal bus, launch attribution, host peers and capture sessions
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -396,15 +396,39 @@ verifies the owner and process descriptor before reporting readiness.
 The owner stops the worker and reaps the bus on exit. Losing the local
 endpoint stops the sandbox.
 
-The bridge handles properties locally and validates PickColor or Screenshot
-before opening a host connection for that identity. It pins the portal's
+The bridge handles screenshot properties locally. It checks grants and
+arguments before opening a host connection for the caller's identity. It pins the portal's
 unique name and calls Registry.Register for explicit IDs. A failed
 registration discards that connection. A later request checks the live
 owner and reconnects as needed. Each dialog has a fresh host token and a
 private path scoped to its caller. The bridge listens before sending the
 call, checks the response sender, destination, path and result type, and
-unicasts the result. It rejects descriptors. Close or caller disconnect
-cancels the host request. Losing the host portal fails pending dialogs.
+unicasts the result. Close or caller disconnect cancels the host request.
+Losing the host portal fails pending dialogs. Each sandbox allows up to
+32 pending requests, 32 screencast sessions and 32 concurrent ScreenCast
+property reads. Incoming calls and dialog responses must be descriptor-free.
+
+### Screencast sessions
+
+The bridge exposes the host's supported source and cursor modes and caps
+the ScreenCast version at 6. A worker per session serializes CreateSession,
+SelectSources, Start and OpenPipeWireRemote. The private sender and session
+path identify the worker. A fresh token on the host keeps the two paths
+distinct. Only OpenPipeWireRemote returns a descriptor. The bridge checks
+that the pinned portal owner sent exactly one connected Unix stream socket.
+It passes the socket to the caller, which reads the stream through PipeWire.
+
+Caller disconnect or Session.Close stops the worker and closes its host
+session. A host Closed signal or loss of the service ends the private
+session and notifies only its owner. The host peer watches for changes
+of service ownership even between calls.
+
+Each host peer keeps its transient restoration tokens in memory across
+client restarts. SelectSources caps mode 2 at 1 and removes a known token
+from the set before forwarding it. Unknown tokens stay private. A successful
+Start can return a replacement. For `screencast:persistent` the bridge
+passes the requested mode and token to the host unchanged. Missing and
+zero modes stay unchanged for both grants.
 
 ### Screenshot files
 
