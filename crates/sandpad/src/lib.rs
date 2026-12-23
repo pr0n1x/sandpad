@@ -35,6 +35,8 @@ pub enum RunError {
     #[error(transparent)]
     Cli(#[from] cli::CliError),
     #[error(transparent)]
+    Portal(#[from] portal::Error),
+    #[error(transparent)]
     Docker(#[from] docker::DockerError),
     #[error(transparent)]
     Profile(#[from] profile::ProfileError),
@@ -112,6 +114,9 @@ pub fn run() -> Result<ExitCode, RunError> {
     if let (Some(profiles), Some(name)) = (profiles, opts.save_profile.take()) {
         profiles.save(&name, &opts)?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if opts.colorpick() && !opts.cmd.is_empty() {
+        portal::enter().map_err(portal::Error::from)?;
     }
     let bound = opts.binds()?;
     let own = opts.own();
@@ -240,13 +245,21 @@ pub fn run() -> Result<ExitCode, RunError> {
 
     // the app: resolved like `which` does, so `sandpad ping` and
     // `sandpad /usr/bin/ping` run the same binary and share a box
-    let (app, app_args): (Option<PathBuf>, Vec<String>) = match opts.cmd.split_first() {
+    let (invoked, app_args) = match opts.cmd.split_first() {
         Some((name, rest)) => {
             let p = which(name).ok_or_else(|| RunError::AppNotFound { name: name.clone() })?;
-            (Some(app_path(p, &bound)), rest.to_vec())
+            (Some(p), rest.to_vec())
         }
         None => (None, Vec::new()),
     };
+
+    let identity = invoked
+        .as_deref()
+        .filter(|_| opts.colorpick())
+        .map(|path| portal::Application::from_launch(&opts, path))
+        .transpose()
+        .map_err(portal::Error::from)?;
+    let app = invoked.map(|path| app_path(path, &bound));
 
     // --snap, on by itself for a snap's binary run directly (realpath
     // /snap/foo/current/...): expose /snap and forbid nested user namespaces,
@@ -324,7 +337,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // basic-store cookies and passwords stop decrypting), the portals,
     // at-spi, gvfs. Without service directories a name nobody owns just
     // doesn't exist, as on a bus-less sandbox before
-    let bus_wrap: Vec<String> = if util::exists("dbus-daemon") {
+    let bus_wrap: Vec<String> = if identity.is_none() && util::exists("dbus-daemon") {
         [
             "sh",
             "-c",
@@ -375,9 +388,13 @@ pub fn run() -> Result<ExitCode, RunError> {
 
     // Hold bwrap until the host helpers are ready. With -n a pipe also
     // supplies the sandbox's resolv.conf after the /etc bind.
-    let pipes = (opts.net() || opts.usb() || opts.askroot() || docker_socket.is_some())
-        .then(net::Pipes::new)
-        .transpose()?;
+    let pipes = (opts.net()
+        || opts.usb()
+        || opts.askroot()
+        || docker_socket.is_some()
+        || identity.is_some())
+    .then(net::Pipes::new)
+    .transpose()?;
 
     // -a root mounts the --root view too: the root service writes the
     // system layer as uid 0, which the plain view's bookkeeping would deny
@@ -621,7 +638,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // preload works inside too (/usr is bound) and silently overrides the
     // app's own decoration setting (e.g. firefox's titlebar checkbox): strip
     // it. --root prepends the shim
-    if bus_wrap.is_empty() {
+    if bus_wrap.is_empty() && identity.is_none() {
         push(&mut args, &["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
     } else {
         push(
@@ -629,7 +646,11 @@ pub fn run() -> Result<ExitCode, RunError> {
             &[
                 "--setenv",
                 "DBUS_SESSION_BUS_ADDRESS",
-                &format!("unix:path={}/bus", runtime.display()),
+                &if identity.is_some() {
+                    portal::address(&runtime)
+                } else {
+                    format!("unix:path={}/bus", runtime.display())
+                },
             ],
         );
     }
@@ -687,6 +708,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.root, "--root");
         flag(snap, "--snap");
         flag(opts.askroot(), "-a root");
+        flag(identity.is_some(), "-a colorpick");
         if let Some(socket) = &docker_socket {
             flag(true, "-a docker");
             flag(true, &format!("DOCKER_HOST=unix://{}", socket.display()));
@@ -766,6 +788,9 @@ pub fn run() -> Result<ExitCode, RunError> {
     let nested = !app_wrap.is_empty();
     // the command in a sandbox that is up, instead of a sandbox of its own
     let join = |target: join::Target, terminal: Option<tty::Terminal>, cleanup: Option<Cleanup>| {
+        if let Some(app) = &identity {
+            portal::register(target.owner, app)?;
+        }
         // what of the bwrap command line concerns the command itself
         let mut env: Vec<join::EnvEdit> = Vec::new();
         let mut caps: Vec<String> = Vec::new();
@@ -910,6 +935,16 @@ pub fn run() -> Result<ExitCode, RunError> {
         })
         .transpose()?;
 
+    let portal = identity
+        .map(|app| {
+            portal::Bridge::bind(
+                &runtime,
+                keep.is_none().then_some(app),
+                opts.root,
+                &mut args,
+            )
+        })
+        .transpose()?;
     let code = match pipes {
         None => {
             if cleanup.is_empty() && terminal.is_none() && keep.is_none() {
@@ -952,6 +987,7 @@ pub fn run() -> Result<ExitCode, RunError> {
                 usb: opts.usb(),
                 askroot: askroot_host,
                 docker,
+                portal,
                 unroot: !app_wrap.is_empty(),
                 data_fds,
                 keep,

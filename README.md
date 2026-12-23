@@ -96,11 +96,11 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   does the same for other files.
 - **Wayland GUI, GPU and sound**: the Wayland socket, `/dev/dri` and
   PipeWire/PulseAudio sockets are passed through. The host's D-Bus session
-  bus is deliberately not: the sandbox gets a session bus of its own, a
-  `dbus-daemon` started inside it before the app (at `$XDG_RUNTIME_DIR/bus`
-  as usual), with nothing on it but the apps of that sandbox. That is what
-  lets a second run joining the first talk to it (see below): Firefox asks
-  its running instance for a new window over the session bus.
+  bus stays private to the host. Each sandbox has its own session bus
+  at `$XDG_RUNTIME_DIR/bus`. Apps in the same sandbox can find each other
+  there. For example, Firefox uses the bus to ask its running instance
+  for a new window. With `-a colorpick` Sandpad also serves a filtered
+  desktop portal on this bus.
   The webcam is not either, unless granted with `-a camera`, nor are USB
   and HID devices without `-a usb`.
 - **System appearance**: the host's theme configs (`~/.config/kdeglobals`,
@@ -110,7 +110,7 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   matters on Wayland: GTK takes the theme and the titlebar-button layout
   (KDE syncs both into GSettings) from there, overriding `settings.ini` —
   without it Firefox draws GNOME's `menu:close` buttons in Adwaita. Apps that only listen to the desktop portal (libadwaita, Electron)
-  won't pick it up — there is no portal on the sandbox's bus.
+  won't pick it up because the sandbox has no Settings portal.
 - **No terminal control** by default (`--new-session`).
 - **Snap binaries** (app path under `/snap`, e.g.
   `` sandbox "$(realpath /snap/firefox/current/usr/lib/firefox/firefox)" ``):
@@ -164,8 +164,11 @@ for `-p NAME` and `--save-profile NAME`.
   `org.mozilla.firefox.sandpad.runet`. The ID accepts ASCII letters, digits,
   `_`, `+`, `-` and `.` and cannot begin with `-` or `.`.
   The editor previews the ID and uses the draft's target path when testing `%k`.
-  Sandpad only derives and validates this ID. It does not expose the entry,
-  register with the host portal or change which sandbox the command joins.
+  With `-a colorpick`, Sandpad registers the ID on the host portal connection
+  before the first picker request. The desktop entry must be installed
+  where the host portal can find it. A failed registration rejects that
+  request. The file stays outside the box unless shared separately.
+  The ID has no effect on which sandbox the command joins.
 
 - `-i`, `--interactive` — drop `--new-session` so an interactive shell inside
   the sandbox gets job control (like `docker run -i`). Only safe when the
@@ -374,6 +377,14 @@ for `-p NAME` and `--save-profile NAME`.
       and re-sends each event inside. libudev accepts them because the
       sender's uid is the app's own.
   - `x11` — same as `-x`.
+  - `colorpick` — let apps ask the desktop to select a pixel and return
+    its RGB color through `org.freedesktop.portal.Screenshot.PickColor`.
+    For example, run `sandpad -a colorpick krita` with an app that uses
+    the portal. The grant covers every process in that sandbox. It gives
+    no access to screenshots, screen sharing or other host services.
+    The sandbox can start while the host portal is offline. A failed
+    request can be retried after the desktop service returns. If the
+    private bus or the local bridge cannot start, the app stays stopped.
   - `docker` — give all processes in the sandbox access to the
     [Docker API](#docker-access) through a socket proxy that maps bind
     sources. **Trusted apps only.** A rootful daemon can control the host.
@@ -688,6 +699,11 @@ with `-r`.
 ## Requirements
 
 - `bubblewrap` (`apt install bubblewrap`)
+- `-a colorpick` needs a systemd user manager, `systemd-run` with
+  `--expand-environment=no`, unified cgroups, a kernel providing
+  `SO_PEERPIDFD` for joins, and `dbus-daemon` with `ProcessFD` support.
+  The host needs a desktop portal with a color picker. Explicit
+  `--desktop` IDs also need the portal Registry interface.
 - `passt` (`apt install passt`) — only for `-n`/`--net`. No AppArmor setup
   needed: pasta only attaches to the netns bwrap already created, and joining
   an existing namespace isn't gated by the Ubuntu userns restriction.

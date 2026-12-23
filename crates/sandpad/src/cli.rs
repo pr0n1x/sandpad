@@ -237,7 +237,7 @@ repeatable. SPEC is one of
     )]
     pub x11_flag: bool,
 
-    /// Allow camera, usb, x11, root, docker
+    /// Allow camera, usb, x11, root, docker, colorpick
     #[arg(
         short = 'a',
         long = "allow",
@@ -255,6 +255,7 @@ Known permissions:
            whether the command may run as root in the sandbox (a
            dialog per request); root means the box's own system
            layer, never the host
+  colorpick  pick a color through the desktop portal
   docker   Docker API proxy with box bind paths. Trusted apps only,
            the daemon can control the host. Automatic for the
            system Docker CLI launched directly."
@@ -325,6 +326,7 @@ pub enum Permission {
     /// sudo/pkexec shims and the root service, asking the host
     Root,
     Docker,
+    Colorpick,
 }
 
 /// One -l: `auto` and `none` replace what came before, port specs add up.
@@ -713,6 +715,10 @@ impl Cli {
         self.permits(Permission::Camera)
     }
 
+    pub fn colorpick(&self) -> bool {
+        self.permits(Permission::Colorpick)
+    }
+
     pub fn docker(&self) -> bool {
         self.permits(Permission::Docker)
     }
@@ -733,6 +739,7 @@ impl Cli {
             (self.usb(), "usb"),
             (self.askroot(), "root"),
             (self.docker(), "docker"),
+            (self.colorpick(), "colorpick"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

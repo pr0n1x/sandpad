@@ -188,3 +188,12 @@
 - **Decision:** Prepare a unique systemd user scope per invocation, associate its unit with the application in the host's per-zygote table, and resolve the private bus's ProcessFD in host procfs. Check the descriptor before and after the cgroup lookup.
 - **Alternatives:** Parent walks lose orphaned helpers. Environment values can be changed by the app. A numeric PID can name another process by the time the host reads procfs.
 - **Consequences:** This approach needs a systemd user manager, unified cgroups, procfs and a private bus supporting ProcessFD for portal launches. The bridge must get credentials from the authenticated bus, keep scope registration host-only and prevent clients from moving themselves between scopes. The integration harness exercises the scope prefix around the launcher. Ordinary CLI launches do not use it.
+
+## D22 (2026-12-23) — Reserve the private endpoint before application startup
+
+- **Status:** accepted
+- **Decided by:** agent (assumption, confirm at review)
+- **Question:** Where can the bridge start a trusted bus and associate joining launchers before releasing an app?
+- **Decision:** Start an owner-managed dbus-daemon while bwrap is blocked. Verify its credentials and reserve the service name before releasing the app. Use a host-network abstract socket with peer credentials and a peer process descriptor for joins. Match the private daemon's user namespace to the app for --root. Keep the host portal connection lazy and pin its unique owner.
+- **Alternatives:** An app-writable bus configuration or a race to acquire the name after startup permits impersonation. Running the bus under the host UID for --root fails EXTERNAL authentication for libdbus clients.
+- **Consequences:** Portal joins require SO_PEERPIDFD. The mounted directory exposes the socket alone. The bridge worker starts after the last helper fork. Host portal loss affects requests and local bus loss ends the sandbox.

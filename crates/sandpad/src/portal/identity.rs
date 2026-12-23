@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,6 +22,8 @@ pub enum IdentityError {
     Cli(#[from] CliError),
     #[error("cannot establish the portal client's launch")]
     Process(#[from] io::Error),
+    #[error("cannot start the portal user scope with systemd-run")]
+    Scope { source: io::Error },
     #[error("portal request has no live process descriptor")]
     NoProcess,
     #[error("portal client belongs to no registered launch")]
@@ -52,24 +55,96 @@ pub struct Launches {
     scopes: HashMap<String, Application>,
 }
 
+/// Only the launcher consumes this re-exec guard. The kernel supplies the
+/// actual scope and all client identities.
+const SCOPE_ENV: &str = "SANDPAD_STARTING_SCOPE";
+
+fn scope_command() -> Result<(String, Command), IdentityError> {
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let unit = format!("sandpad-{}.scope", nonce.trim_end());
+    let mut command = Command::new("systemd-run");
+    command.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--expand-environment=no",
+        "--unit",
+        &unit,
+        "--",
+    ]);
+    Ok((unit, command))
+}
+
+/// Enter a fresh scope before creating resources or taking any locks.
+pub(crate) fn enter() -> Result<(), IdentityError> {
+    if let Some(expected) = std::env::var_os(SCOPE_ENV) {
+        std::env::remove_var(SCOPE_ENV);
+        let groups = fs::read_to_string("/proc/self/cgroup")?;
+        let actual = unit(&groups)?;
+        if expected != actual {
+            return Err(IdentityError::UnknownLaunch);
+        }
+        return Ok(());
+    }
+    let (unit, mut command) = scope_command()?;
+    let source = command
+        .env(SCOPE_ENV, unit)
+        .arg(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    Err(IdentityError::Scope { source })
+}
+
+fn group(groups: &str) -> Result<&str, IdentityError> {
+    groups
+        .lines()
+        .find_map(|line| line.strip_prefix(UNIFIED))
+        .filter(|path| path.starts_with('/'))
+        .ok_or(IdentityError::UnknownLaunch)
+}
+
+fn unit(groups: &str) -> Result<&str, IdentityError> {
+    group(groups)?
+        .rsplit('/')
+        .next()
+        .filter(|name| name.starts_with("sandpad-") && name.ends_with(".scope"))
+        .ok_or(IdentityError::UnknownLaunch)
+}
+
+fn groups_of(process: BorrowedFd<'_>) -> Result<String, IdentityError> {
+    process_groups(process, |pid| {
+        fs::read_to_string(format!("/proc/{pid}/cgroup"))
+    })
+}
+
 impl Launches {
+    pub(super) fn record(
+        &mut self,
+        process: BorrowedFd<'_>,
+        app: Application,
+    ) -> Result<(), IdentityError> {
+        let groups = groups_of(process)?;
+        let name = unit(&groups)?;
+        let path = group(&groups)?;
+        self.scopes
+            .retain(|key, _| Path::new("/sys/fs/cgroup").join(key).exists());
+        if self
+            .scopes
+            .keys()
+            .any(|key| key.rsplit('/').next() == Some(name))
+        {
+            return Err(IdentityError::UnknownLaunch);
+        }
+        self.scopes.insert(path.trim_start_matches('/').into(), app);
+        Ok(())
+    }
+
     /// Prepare a command prefix on the host before the launcher forks
     /// or enters the target namespaces. A new scope must never replace a
     /// live launch, even for a second invocation of the same application.
     pub fn prepare(&mut self, app: Application) -> Result<Command, IdentityError> {
-        let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-        let unit = format!("sandpad-{}.scope", nonce.trim_end());
-        let mut command = Command::new("systemd-run");
-        command.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--expand-environment=no",
-            "--unit",
-            &unit,
-            "--",
-        ]);
+        let (unit, command) = scope_command()?;
         self.scopes.insert(unit, app);
         Ok(command)
     }
@@ -78,15 +153,12 @@ impl Launches {
     /// for the unique sender, never from a method argument supplied by the app.
     pub fn identify(&self, process: Option<BorrowedFd<'_>>) -> Result<&Application, IdentityError> {
         let process = process.ok_or(IdentityError::NoProcess)?;
-        let groups = process_groups(process, |pid| {
-            fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        })?;
-        let unit = groups
-            .lines()
-            .find_map(|line| line.strip_prefix(UNIFIED))
-            .and_then(|path| path.rsplit('/').next())
-            .ok_or(IdentityError::UnknownLaunch)?;
-        self.scopes.get(unit).ok_or(IdentityError::UnknownLaunch)
+        let groups = groups_of(process)?;
+        let path = group(&groups)?.trim_start_matches('/');
+        self.scopes
+            .get(path)
+            .or_else(|| self.scopes.get(unit(&groups).ok()?))
+            .ok_or(IdentityError::UnknownLaunch)
     }
 }
 

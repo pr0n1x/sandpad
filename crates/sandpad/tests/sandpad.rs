@@ -2841,3 +2841,50 @@ fn portal_identity_survives_joins_detach_and_reparenting() {
         assert!(wait_for(&mut owner, GONE_TIMEOUT).success());
     }
 }
+
+#[test]
+fn portal_picker_filters_private_clients_and_recovers_on_a_mock_bus() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(
+        have("dbus-run-session")
+            && have("systemd-run")
+            && Command::new("/usr/bin/python3")
+                .args(["-c", "import dbus, gi"])
+                .status()
+                .is_ok_and(|status| status.success()),
+        "D-Bus test programs unavailable"
+    );
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return;
+    };
+    let manager = Path::new(&runtime).join("systemd/private");
+    require!(manager.exists(), "systemd user manager unavailable");
+    let s = Scratch::new("picker");
+    // systemd-run uses the user's manager. The portal uses only the mock bus.
+    fs::create_dir(s.dir.join("run/systemd")).unwrap();
+    std::os::unix::fs::symlink(manager, s.dir.join("run/systemd/private")).unwrap();
+    let config = s.dir.join("mock.conf");
+    fs::write(&config,format!(r#"<busconfig>
+        <type>session</type><auth>EXTERNAL</auth><apparmor mode="disabled"/>
+        <listen>unix:path={}</listen>
+        <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy>
+        </busconfig>"#,s.path("mock"))).unwrap();
+    let mut test = Command::new("dbus-run-session")
+        .arg(format!("--config-file={}", config.display()))
+        .args([
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            include_str!("portal_host.py"),
+            SANDPAD,
+        ])
+        .arg(&s.dir)
+        .arg(include_str!("portal_client.py"))
+        .arg(GONE_TIMEOUT.as_secs().to_string())
+        .spawn()
+        .unwrap();
+    // Several launches exercise a shared owner and two host portal owners.
+    const SCENARIO_LIMIT: Duration = Duration::from_secs(90);
+    let status = wait_for(&mut test, SCENARIO_LIMIT);
+    assert!(status.success(), "mock portal: {status}");
+}

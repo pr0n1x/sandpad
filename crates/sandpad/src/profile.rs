@@ -374,6 +374,7 @@ mod tests {
     fn allow_strings_and_arrays_grant_the_same_access() {
         for (string, array) in [
             (r#""camera""#, r#"["camera"]"#),
+            (r#""colorpick""#, r#"["colorpick"]"#),
             (r#""x11""#, r#"["x11"]"#),
             (r#""camera, usb""#, r#"["camera", "usb"]"#),
         ] {

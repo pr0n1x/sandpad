@@ -49,8 +49,9 @@ control path. Read ProcessFD from GetConnectionCredentials for the actual
 private sender and look up its unified cgroup through host procfs. Verify
 the same process descriptor around the lookup. Keep the scope hierarchy
 read-only in the sandbox. Retire registrations when their scopes disappear,
-independently of transient token state. The proof in task 1.1 uses a test
-driver for the owner. Task 1.2 connects the owner to the launcher.
+independently of transient token state. The owner records joiners
+through an abstract Unix socket in the host network namespace. The bus
+uses the app's numeric UID for EXTERNAL authentication (D22).
 
 Open host bus connections on first use, scoped by zygote and identity. Call
 Registry.Register only for explicit IDs and before other portal calls.

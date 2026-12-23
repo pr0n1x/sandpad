@@ -1,0 +1,354 @@
+//! Translate private request handles to per-call host handles. Only the
+//! original private connection can cancel a request or receive its result.
+
+use super::host::{Host, Peer};
+use super::{Application, Error, Launches, DESTINATION, OBJECT};
+use crate::util::warn;
+use futures_lite::StreamExt;
+use std::collections::HashMap;
+use std::os::fd::AsFd;
+use std::sync::Arc;
+use tokio::sync::{oneshot, Mutex};
+use zbus::fdo::DBusProxy;
+use zbus::message::Type;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, Message, MessageStream};
+
+/// The only supported capture interface for a picker grant.
+const SCREENSHOT: &str = "org.freedesktop.portal.Screenshot";
+/// Responses and Close are scoped to a request object.
+const REQUEST: &str = "org.freedesktop.portal.Request";
+/// Apps use this portal error to distinguish policy from host failures.
+const DENIED: &str = "org.freedesktop.portal.Error.NotAllowed";
+/// A failed host handshake leaves the local endpoint usable.
+const FAILED: &str = "org.freedesktop.portal.Error.Failed";
+/// Version 2 introduced PickColor.
+const VERSION: u32 = 2;
+/// A non-cancellation failure in the portal Response protocol.
+const FAILURE: u32 = 2;
+/// Bound concurrent dialogs and their associated bus subscriptions.
+const MAX_REQUESTS: usize = 32;
+
+type Options = HashMap<String, OwnedValue>;
+type Key = (String, String);
+
+pub(super) struct Requests {
+    bus: Connection,
+    host: Arc<Mutex<Host>>,
+    pending: HashMap<Key, oneshot::Sender<()>>,
+}
+
+pub(super) async fn watch_names(bus: &Connection, name: Option<&str>) -> Result<(), Error> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?;
+    let rule = match name {
+        Some(name) => rule.arg(0, name)?,
+        None => rule,
+    }
+    .build();
+    DBusProxy::new(bus).await?.add_match_rule(rule).await?;
+    Ok(())
+}
+
+fn ownership_change(message: &Message) -> Option<(String, String, String)> {
+    let header = message.header();
+    if message.message_type() == Type::Signal
+        && header.sender()?.as_str() == "org.freedesktop.DBus"
+        && header.interface()?.as_str() == "org.freedesktop.DBus"
+        && header.member()?.as_str() == "NameOwnerChanged"
+    {
+        return message.body().deserialize().ok();
+    }
+    None
+}
+
+impl Requests {
+    pub(super) async fn new(bus: Connection) -> Result<Self, Error> {
+        watch_names(&bus, None).await?;
+        Ok(Self {
+            bus,
+            host: Arc::default(),
+            pending: HashMap::new(),
+        })
+    }
+
+    pub(super) async fn dispatch(
+        &mut self,
+        message: Message,
+        launches: &Launches,
+    ) -> Result<(), Error> {
+        self.pending.retain(|_, cancel| !cancel.is_closed());
+        if let Some((name, old, new)) = ownership_change(&message) {
+            if name == old && new.is_empty() {
+                self.pending.retain(|(sender, _), _| sender != &name);
+            }
+            return Ok(());
+        }
+        if message.message_type() != Type::MethodCall {
+            return Ok(());
+        }
+        let header = message.header();
+        let Some(sender) = header.sender() else {
+            return Ok(());
+        };
+        let path = header
+            .path()
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let interface = header
+            .interface()
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let member = header
+            .member()
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let denied = || {
+            self.bus
+                .reply_error(&header, DENIED, &"Not allowed by sandpad")
+        };
+        if !message.data().fds().is_empty() {
+            return Ok(denied().await?);
+        }
+        if (interface, member) == (REQUEST, "Close") && message.body().deserialize::<()>().is_ok() {
+            if self
+                .pending
+                .remove(&(sender.to_string(), path.to_owned()))
+                .is_some()
+            {
+                return Ok(self.bus.reply(&header, &()).await?);
+            }
+            return Ok(denied().await?);
+        }
+        if path != OBJECT {
+            return Ok(denied().await?);
+        }
+        match (interface, member) {
+            ("org.freedesktop.DBus.Properties", "Get")
+                if matches!(
+                    message.body().deserialize::<(&str, &str)>(),
+                    Ok((SCREENSHOT, "version"))
+                ) =>
+            {
+                return Ok(self.bus.reply(&header, &Value::from(VERSION)).await?);
+            }
+            ("org.freedesktop.DBus.Properties", "GetAll")
+                if matches!(message.body().deserialize::<&str>(), Ok(SCREENSHOT)) =>
+            {
+                return Ok(self
+                    .bus
+                    .reply(&header, &HashMap::from([("version", Value::from(VERSION))]))
+                    .await?);
+            }
+            ("org.freedesktop.DBus.Introspectable", "Introspect")
+                if message.body().deserialize::<()>().is_ok() =>
+            {
+                return Ok(self.bus.reply(&header, &include_str!("picker.xml")).await?);
+            }
+            (SCREENSHOT, "PickColor") => (),
+            _ => return Ok(denied().await?),
+        }
+        let Ok((parent, mut options)) = message.body().deserialize::<(String, Options)>() else {
+            return Ok(denied().await?);
+        };
+        let token = match options.remove("handle_token") {
+            None => nonce()?,
+            Some(value) => match String::try_from(value) {
+                Ok(token)
+                    if !token.is_empty()
+                        && token
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+                {
+                    token
+                }
+                _ => return Ok(denied().await?),
+            },
+        };
+        let path = handle(sender.as_str(), &token);
+        let key = (sender.to_string(), path.clone());
+        if !options.is_empty()
+            || self.pending.contains_key(&key)
+            || self.pending.len() >= MAX_REQUESTS
+        {
+            return Ok(denied().await?);
+        }
+        let credentials = DBusProxy::new(&self.bus)
+            .await?
+            .get_connection_credentials(sender.clone().into())
+            .await;
+        let Ok(credentials) = credentials else {
+            return Ok(denied().await?);
+        };
+        let Ok(app) = launches.identify(credentials.process_fd().map(AsFd::as_fd)) else {
+            return Ok(denied().await?);
+        };
+        let (cancel, closed) = oneshot::channel();
+        self.pending.insert(key, cancel);
+        let request = Picker {
+            bus: self.bus.clone(),
+            host: self.host.clone(),
+            app: app.clone(),
+            path,
+            parent,
+        };
+        tokio::spawn(async move {
+            if let Err(error) = request.run(message, closed).await {
+                warn(format!("portal picker: {error}"));
+            }
+        });
+        Ok(())
+    }
+}
+
+fn nonce() -> Result<String, Error> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+        .trim()
+        .replace('-', ""))
+}
+
+fn handle(sender: &str, token: &str) -> String {
+    let name = sender.trim_start_matches(':').replace('.', "_");
+    format!("{OBJECT}/request/{name}/{token}")
+}
+
+struct Picker {
+    bus: Connection,
+    host: Arc<Mutex<Host>>,
+    app: Application,
+    path: String,
+    parent: String,
+}
+
+struct Dialog {
+    peer: Peer,
+    path: OwnedObjectPath,
+    messages: MessageStream,
+}
+
+impl Picker {
+    async fn open(&self) -> Result<Dialog, Error> {
+        let peer = self.host.lock().await.peer(&self.app).await?;
+        // A fast portal can signal before its method reply arrives.
+        let messages = MessageStream::from(&peer.bus);
+        let token = nonce()?;
+        let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+        let result = peer
+            .bus
+            .call_method(
+                Some(&peer.owner),
+                OBJECT,
+                Some(SCREENSHOT),
+                "PickColor",
+                &(&self.parent, options),
+            )
+            .await?;
+        super::host::peer_reply(&result, &peer.owner)?;
+        let path: OwnedObjectPath = result.body().deserialize()?;
+        let name = peer.bus.unique_name().ok_or(Error::Peer)?;
+        if path.as_str() != handle(name.as_str(), &token) {
+            return Err(Error::Response);
+        }
+        Ok(Dialog {
+            peer,
+            path,
+            messages,
+        })
+    }
+
+    async fn run(self, message: Message, closed: oneshot::Receiver<()>) -> Result<(), Error> {
+        let header = message.header();
+        let sender = header.sender().ok_or(Error::Peer)?;
+        let mut dialog = match super::bounded(self.open()).await {
+            Ok(dialog) => dialog,
+            Err(error) => {
+                self.bus
+                    .reply_error(&header, FAILED, &error.to_string())
+                    .await?;
+                return Err(error);
+            }
+        };
+        let local = OwnedObjectPath::try_from(self.path.as_str()).map_err(|_| Error::Response)?;
+        if let Err(error) = self.bus.reply(&header, &local).await {
+            dialog.close().await?;
+            return Err(error.into());
+        }
+        let (status, result) = tokio::select! {
+            _ = closed => return dialog.close().await,
+            response = dialog.response() => match response {
+                Ok(response) => response,
+                Err(error) => {
+                    warn(format!("portal response: {error}"));
+                    (FAILURE, Options::new())
+                }
+            }
+        };
+        self.bus
+            .emit_signal(
+                Some(sender.as_str()),
+                local,
+                REQUEST,
+                "Response",
+                &(status, result),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl Dialog {
+    async fn close(self) -> Result<(), Error> {
+        self.peer
+            .bus
+            .call_method(
+                Some(&self.peer.owner),
+                self.path,
+                Some(REQUEST),
+                "Close",
+                &(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn response(&mut self) -> Result<(u32, Options), Error> {
+        while let Some(message) = self.messages.next().await {
+            let message = message?;
+            if let Some((name, old, _new)) = ownership_change(&message) {
+                if name == DESTINATION && old == self.peer.owner.as_str() {
+                    return Err(Error::Disconnected);
+                }
+            }
+            let header = message.header();
+            if message.message_type() != Type::Signal
+                || header.sender().map(|value| value.as_str()) != Some(self.peer.owner.as_str())
+                || header.destination().map(|value| value.as_str())
+                    != self.peer.bus.unique_name().map(|value| value.as_str())
+                || header.path().map(|value| value.as_str()) != Some(self.path.as_str())
+                || header.interface().map(|value| value.as_str()) != Some(REQUEST)
+                || header.member().map(|value| value.as_str()) != Some("Response")
+            {
+                continue;
+            }
+            if !message.data().fds().is_empty() {
+                return Err(Error::Response);
+            }
+            let (status, mut results) = message.body().deserialize::<(u32, Options)>()?;
+            if status != 0 {
+                return Ok((status.min(FAILURE), Options::new()));
+            }
+            let color = results.remove("color").ok_or(Error::Response)?;
+            let (r, g, b) = <(f64, f64, f64)>::try_from(color).map_err(|_| Error::Response)?;
+            if ![r, g, b].iter().all(|value| (0.0..=1.0).contains(value)) {
+                return Err(Error::Response);
+            }
+            let value =
+                OwnedValue::try_from(Value::from((r, g, b))).map_err(|_| Error::Response)?;
+            return Ok((0, HashMap::from([("color".into(), value)])));
+        }
+        Err(Error::Disconnected)
+    }
+}

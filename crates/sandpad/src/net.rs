@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 pub enum NetError {
     #[error(transparent)]
     Docker(#[from] crate::docker::DockerError),
+    #[error(transparent)]
+    Portal(#[from] crate::portal::Error),
     #[error("pipe")]
     Pipe { source: io::Error },
     #[error("fcntl")]
@@ -143,6 +145,7 @@ pub struct Helpers<'a> {
     /// -a root: the server for the sudo/pkexec shims inside
     pub askroot: Option<crate::askroot::Host>,
     pub docker: Option<crate::docker::Proxy>,
+    pub portal: Option<crate::portal::Bridge>,
     /// Whether the command prefix creates a nested user namespace to map.
     pub unroot: bool,
     /// files bwrap reads from memory at start (--ro-bind-data): the
@@ -678,6 +681,7 @@ pub fn run(
         usb,
         askroot,
         docker,
+        portal,
         unroot,
         data_fds,
         keep,
@@ -770,6 +774,9 @@ pub fn run(
     if usb {
         started.relay = crate::uevent::forward(child_pid);
     }
+    let _portal_exit_on_drop = portal
+        .map(|bridge| bridge.start(&child, child_pid))
+        .transpose()?;
     let _docker_exit_on_drop = docker.map(|s| s.start()).transpose()?;
     if let Some(host) = askroot {
         host.start(child_pid);
@@ -806,7 +813,7 @@ fn parse_child_pid(line: &str) -> Option<i32> {
 }
 
 /// Read one line from a pipe, giving up after `timeout`.
-fn read_line_timeout(mut f: &fs::File, timeout: Duration) -> Option<String> {
+pub(crate) fn read_line_timeout(mut f: &fs::File, timeout: Duration) -> Option<String> {
     let mut line = Vec::new();
     let deadline = Instant::now() + timeout;
     loop {

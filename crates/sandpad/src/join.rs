@@ -129,6 +129,7 @@ struct GoingDown;
 /// (with --daemon that process is the keeper), and this run's share of a
 /// --daemon sandbox, held for as long as this process lives.
 pub struct Target {
+    pub owner: i32,
     pub app: i32,
     share: Option<fs::File>,
 }
@@ -376,7 +377,13 @@ impl Registry {
                     }
                 };
                 match target(pid, nested) {
-                    Some(app) => return Ok(Some(Target { app, share })),
+                    Some(app) => {
+                        return Ok(Some(Target {
+                            owner: pid,
+                            app,
+                            share,
+                        }))
+                    }
                     None => starting = true,
                 }
             }

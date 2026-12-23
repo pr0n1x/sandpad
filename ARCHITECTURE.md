@@ -72,7 +72,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/profile.rs         named options, confirmation and atomic file replacement
-  src/portal/            private bus client attribution by launch scope and process descriptor
+  src/portal/            private portal bus, launch attribution, host peers and picker requests
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -365,7 +365,7 @@ fails. The child has no error to return once it exists: it prints on the
 stderr it inherited and ends with 125 or 127, which the parent returns
 as the command's status.
 
-### Portal client identity
+### Private desktop portal
 
 The `portal` library associates a systemd user scope with each invocation
 in a per-zygote table. A desktop entry supplies the application ID. In
@@ -375,9 +375,36 @@ cgroup of that process. The host checks the descriptor on both sides of
 the procfs lookup to detect exit and PID reuse. Missing credentials and
 unregistered scopes fail the lookup.
 
-The integration test drives this API around real launches with
-`systemd-run --user --scope` and a private bus that supports `ProcessFD`.
-The launcher itself still starts applications directly.
+With `-a colorpick` the launcher re-execs in a fresh
+`systemd-run --user --scope` before taking locks. It checks the unit in
+procfs. The owner records the initial launch. Each join, including the
+first command with `-Z`, registers over an abstract Unix socket in the
+host network namespace before entering the sandbox. The joining process
+checks the owner's UID and PID. The owner checks the UID and looks up the
+scope through the kernel's peer process descriptor. Later registrations
+prune vanished scopes. The scope and application ID stay out of the
+zygote key. The grant is part of the key.
+
+While bwrap is blocked the owner starts a private `dbus-daemon` and
+binds its socket directory read-only at `$XDG_RUNTIME_DIR/sandpad-portal`.
+The conventional `bus` path points there. For `--root` the daemon enters
+the sandbox's user namespace so EXTERNAL authentication sees UID 0.
+The daemon has no service activation directories. Its policy restricts
+monitoring, eavesdropping and portal signals. A worker checks the daemon
+credentials, reserves `org.freedesktop.portal.Desktop` exclusively and
+verifies the owner and process descriptor before reporting readiness.
+The owner stops the worker and reaps the bus on exit. Losing the local
+endpoint stops the sandbox.
+
+The bridge handles picker properties locally and validates PickColor
+before opening a host connection for that identity. It pins the portal's
+unique name and calls Registry.Register for explicit IDs. A failed
+registration discards that connection. A later request checks the live
+owner and reconnects as needed. Each dialog has a fresh host token and a
+private path scoped to its caller. The bridge listens before sending the
+call, checks the response sender, destination, path and RGB triple, and
+unicasts the result. It rejects descriptors. Close or caller disconnect
+cancels the host request. Losing the host portal fails pending dialogs.
 
 ## The daemon (`-Z`)
 
