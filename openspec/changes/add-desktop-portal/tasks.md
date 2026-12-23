@@ -2,7 +2,7 @@
 
 ## 1. Identity and private bus
 
-- [ ] 1.1 Prove launch attribution for plain, joined, -Z, detached and descendant clients, including reparenting, a replaced Snap target and PID reuse. Deny missing attribution.
+- [x] 1.1 Prove launch attribution for plain, joined, -Z, detached and descendant clients, including reparenting, a replaced Snap target and PID reuse. Deny missing attribution.
 - [ ] 1.2 Implement owner-managed startup, local readiness, protected private bus policy, scoped host connections, registration, loss recovery and signal cleanup.
 - [ ] 1.3 Implement filtered properties, calls, request and session ownership, unicast signals, cancellation and descriptor validation. Test with two private clients and a mock host bus.
 

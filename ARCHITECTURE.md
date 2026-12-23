@@ -72,6 +72,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/profile.rs         named options, confirmation and atomic file replacement
+  src/portal/            private bus client attribution by launch scope and process descriptor
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -363,6 +364,20 @@ listing of the difference is the message), a `setns` or `fork` that
 fails. The child has no error to return once it exists: it prints on the
 stderr it inherited and ends with 125 or 127, which the parent returns
 as the command's status.
+
+### Portal client identity
+
+The `portal` library associates a systemd user scope with each invocation
+in a per-zygote table. A desktop entry supplies the application ID. In
+its absence the key is the absolute invocation path with symlinks intact.
+A client is identified using the private bus's `ProcessFD` and the unified
+cgroup of that process. The host checks the descriptor on both sides of
+the procfs lookup to detect exit and PID reuse. Missing credentials and
+unregistered scopes fail the lookup.
+
+The integration test drives this API around real launches with
+`systemd-run --user --scope` and a private bus that supports `ProcessFD`.
+The launcher itself still starts applications directly.
 
 ## The daemon (`-Z`)
 

@@ -179,3 +179,12 @@
 - **Decision:** Use trusted host attribution, owner-only responses and confined, no-replace destination writes. Treat interactive as a request flag.
 - **Alternatives:** Blind relay, ambient file access and trusting a claimed sender can cross security boundaries.
 - **Consequences:** Prove ownership, denial and file safety with negative tests. The desktop controls actual interaction.
+
+## D21 (2026-12-23) — Attribute launches by user scope and bus process descriptor
+
+- **Status:** accepted
+- **Decided by:** agent (assumption, confirm at review)
+- **Question:** How can a private client retain its launch identity after its parent exits without confusing a reused PID with the original client?
+- **Decision:** Prepare a unique systemd user scope per invocation, associate its unit with the application in the host's per-zygote table, and resolve the private bus's ProcessFD in host procfs. Check the descriptor before and after the cgroup lookup.
+- **Alternatives:** Parent walks lose orphaned helpers. Environment values can be changed by the app. A numeric PID can name another process by the time the host reads procfs.
+- **Consequences:** This approach needs a systemd user manager, unified cgroups, procfs and a private bus supporting ProcessFD for portal launches. The bridge must get credentials from the authenticated bus, keep scope registration host-only and prevent clients from moving themselves between scopes. The integration harness exercises the scope prefix around the launcher. Ordinary CLI launches do not use it.

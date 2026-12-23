@@ -32,7 +32,7 @@ and session paths in both directions, including early signals, using private
 unique sender plus object path. Unicast responses, cancellation and closed
 signals to the right owner. Only OpenPipeWireRemote returns a stream descriptor.
 
-### Attribution and connections (D3–D5, D15–D20)
+### Attribution and connections (D3–D5, D15–D21)
 
 Capture the absolute executable spelling between `which` and `app_path`,
 preserving symlinks. Use disjoint keys for it and an explicit desktop ID.
@@ -42,6 +42,15 @@ senders to that record using kernel-backed process identity. Test reparenting
 and PID reuse before integrating the bridge. If attribution cannot be
 established, refuse the affected request. Never accept identity from a
 method parameter or a mutable environment variable.
+
+Prepare one transient systemd user scope per invocation before namespace
+entry. Register the unique scope with the sandbox owner over a host-only
+control path. Read ProcessFD from GetConnectionCredentials for the actual
+private sender and look up its unified cgroup through host procfs. Verify
+the same process descriptor around the lookup. Keep the scope hierarchy
+read-only in the sandbox. Retire registrations when their scopes disappear,
+independently of transient token state. The proof in task 1.1 uses a test
+driver for the owner. Task 1.2 connects the owner to the launcher.
 
 Open host bus connections on first use, scoped by zygote and identity. Call
 Registry.Register only for explicit IDs and before other portal calls.

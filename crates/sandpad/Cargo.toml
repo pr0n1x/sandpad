@@ -41,5 +41,8 @@ thiserror.workspace = true
 tempfile = "3"
 toml_edit = "0.25"
 
+[dev-dependencies]
+rustix = { version = "1", features = ["net", "process"] }
+
 [lints]
 workspace = true

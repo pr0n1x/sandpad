@@ -9,6 +9,7 @@ mod docker;
 mod join;
 mod net;
 mod owned;
+pub mod portal;
 mod profile;
 mod timezone;
 mod tty;

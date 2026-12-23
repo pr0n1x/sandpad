@@ -2642,3 +2642,202 @@ fn docker_in_arguments_or_a_project_path_does_not_grant_daemon_access() {
         assert!(run.status.success(), "{}", stderr(&run));
     }
 }
+
+/// Transfer the private bus's actual ProcessFD to the test harness. A
+/// grandchild connects only after its intermediate parent has exited.
+const PORTAL_PEER: &str = r#"
+import array, dbus, os, socket, sys, time
+timeout = float(sys.argv[2])
+if sys.argv[3] == 'orphan':
+    parent = os.fork()
+    if parent:
+        os.waitpid(parent, 0)
+        sys.exit(0)
+    if os.fork():
+        os._exit(0)
+    deadline = time.monotonic() + timeout
+    while os.getppid() != 1:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+bus = dbus.SessionBus()
+if sys.argv[3] != 'probe':
+    # Confirm that joins share the owner's bus while keeping distinct identities.
+    bus_id = bus.call_blocking('org.freedesktop.DBus', '/org/freedesktop/DBus',
+        'org.freedesktop.DBus', 'GetId', '', ())
+    marker = os.path.join(os.path.dirname(sys.argv[1]), 'bus-id')
+    if sys.argv[3] == 'owner':
+        with open(marker, 'w') as out:
+            out.write(bus_id)
+    else:
+        with open(marker) as source:
+            assert source.read() == bus_id
+credentials = bus.call_blocking('org.freedesktop.DBus', '/org/freedesktop/DBus',
+    'org.freedesktop.DBus', 'GetConnectionCredentials', 's', (bus.get_unique_name(),))
+if sys.argv[3] == 'probe':
+    sys.exit(0 if 'ProcessFD' in credentials else 1)
+fd = credentials['ProcessFD'].take()
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(timeout)
+    sock.connect(sys.argv[1])
+    sock.sendmsg([b'p'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
+    assert sock.recv(1) == b'x'
+"#;
+
+#[test]
+fn portal_identity_survives_joins_detach_and_reparenting() {
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    use sandpad::portal::{Application, IdentityError, Launches};
+    use std::io::IoSliceMut;
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(
+        have("dbus-run-session") && have("systemd-run"),
+        "no private bus or systemd-run"
+    );
+    let mut probe = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--expand-environment=no",
+            "--",
+            "dbus-run-session",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            PORTAL_PEER,
+            "",
+            &GONE_TIMEOUT.as_secs().to_string(),
+            "probe",
+        ])
+        .spawn()
+        .unwrap();
+    require!(
+        wait_for(&mut probe, GONE_TIMEOUT).success(),
+        "no systemd user manager, python-dbus or private bus ProcessFD support"
+    );
+
+    let s = Scratch::new("portal-id");
+    let shared = s.dir.join("share");
+    fs::create_dir(&shared).unwrap();
+    let socket = shared.join("peer");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let receive = || {
+        let deadline = Instant::now() + GONE_TIMEOUT;
+        let connection: UnixStream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "private bus peer did not connect"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accepting test client: {error}"),
+            }
+        };
+        connection.set_read_timeout(Some(GONE_TIMEOUT)).unwrap();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut tag = [0];
+        let message = recvmsg(
+            &connection,
+            &mut [IoSliceMut::new(&mut tag)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+        .unwrap();
+        assert_eq!(message.bytes, 1);
+        assert_eq!(&tag, b"p");
+        let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
+            panic!("missing ProcessFD");
+        };
+        let fd = fds.next().unwrap();
+        connection.set_write_timeout(Some(GONE_TIMEOUT)).unwrap();
+        (connection, fd)
+    };
+
+    for daemon in [false, true] {
+        let mut launches = Launches::default();
+        let start = |launches: &mut Launches, name: &str, mode: &str| {
+            let mut args = Vec::new();
+            if mode != "orphan" {
+                args.extend(["--desktop".to_owned(), format!("{name}.desktop")]);
+            }
+            args.push("/usr/bin/python3".to_owned());
+            let options = sandpad::cli::parse(args.clone()).unwrap();
+            let identity = Application::from_launch(&options, Path::new(&options.cmd[0])).unwrap();
+            let mut command = launches.prepare(identity).unwrap();
+            command
+                .arg("env")
+                .arg(format!("HOME={}", s.home().display()))
+                .arg(format!("XDG_RUNTIME_DIR={}", s.path("run")))
+                .arg("WAYLAND_DISPLAY=wayland-0")
+                .arg(SANDPAD)
+                .arg("-w")
+                .arg(&shared)
+                .arg("-b")
+                .arg(s.box_dir())
+                .args(["-z", if daemon { "keeper" } else { "plain" }]);
+            if daemon {
+                command.arg("-Z");
+            }
+            if mode == "detached" {
+                command.arg("-d");
+            }
+            command
+                .args(args)
+                .args(["-c", PORTAL_PEER])
+                .arg(&socket)
+                .arg(GONE_TIMEOUT.as_secs().to_string())
+                .arg(mode)
+                .spawn()
+                .unwrap()
+        };
+        let mut owner = start(&mut launches, "original", "owner");
+        let (mut owner_socket, first) = receive();
+        assert_eq!(
+            launches.identify(Some(first.as_fd())).unwrap(),
+            &Application::Desktop("original".into())
+        );
+        assert!(matches!(
+            Launches::default().identify(Some(first.as_fd())),
+            Err(IdentityError::UnknownLaunch)
+        ));
+        for mode in ["joined", "orphan", "detached"] {
+            let mut joined = start(&mut launches, mode, mode);
+            let (mut peer, process) = receive();
+            let expected = if mode == "orphan" {
+                Application::Invocation("/usr/bin/python3".into())
+            } else {
+                Application::Desktop(mode.into())
+            };
+            let mut verify_peer = || {
+                assert_eq!(launches.identify(Some(process.as_fd())).unwrap(), &expected);
+                assert_eq!(
+                    launches.identify(Some(first.as_fd())).unwrap(),
+                    &Application::Desktop("original".into())
+                );
+                peer.write_all(b"x").unwrap();
+            };
+            if mode == "joined" {
+                verify_peer();
+                assert!(wait_for(&mut joined, GONE_TIMEOUT).success());
+                assert!(matches!(
+                    launches.identify(Some(process.as_fd())),
+                    Err(IdentityError::NoProcess)
+                ));
+            } else {
+                assert!(wait_for(&mut joined, GONE_TIMEOUT).success());
+                verify_peer();
+            }
+        }
+        owner_socket.write_all(b"x").unwrap();
+        assert!(wait_for(&mut owner, GONE_TIMEOUT).success());
+    }
+}
