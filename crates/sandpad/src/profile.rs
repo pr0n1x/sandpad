@@ -371,6 +371,18 @@ mod tests {
     }
 
     #[test]
+    fn profiles_save_the_effective_capture_grant() {
+        let doc = r#"allow = ["screenshot", "colorpick", "screenshot:noninteractive"]"#
+            .parse::<DocumentMut>()
+            .unwrap();
+        let opts = settings("work", doc.as_table()).unwrap();
+        assert_eq!(
+            profile_table(&opts)["allow"].to_string(),
+            r#"["screenshot:noninteractive"]"#
+        );
+    }
+
+    #[test]
     fn allow_strings_and_arrays_grant_the_same_access() {
         for (string, array) in [
             (r#""camera""#, r#"["camera"]"#),

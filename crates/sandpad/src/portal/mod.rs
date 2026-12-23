@@ -5,6 +5,8 @@ mod control;
 mod host;
 mod identity;
 mod request;
+mod screenshot;
+pub(crate) use screenshot::Files;
 
 pub(crate) use bus::address;
 pub(crate) use control::register;
@@ -60,10 +62,15 @@ pub enum Error {
     Disconnected,
     #[error("invalid desktop portal response")]
     Response,
+    #[error("unsafe private screenshot destination")]
+    Destination,
+    #[error("screenshot copy worker stopped")]
+    Copy(#[from] tokio::task::JoinError),
 }
 
 pub(crate) struct Bridge {
     bus: bus::Prepared,
+    files: Option<Files>,
     control: UnixListener,
     launches: Launches,
 }
@@ -72,6 +79,7 @@ impl Bridge {
     pub(crate) fn bind(
         runtime: &Path,
         initial: Option<Application>,
+        files: Option<Files>,
         root: bool,
         args: &mut Vec<OsString>,
     ) -> Result<Self, Error> {
@@ -84,6 +92,7 @@ impl Bridge {
         let bus = bus::Prepared::bind(runtime, root, args)?;
         Ok(Self {
             bus,
+            files,
             control,
             launches,
         })
@@ -98,12 +107,13 @@ impl Bridge {
             .build()?;
         let (ready, started) = mpsc::sync_channel(1);
         let (stop, shutdown) = oneshot::channel();
+        let files = self.files.map(|files| files.attach(init)).transpose()?;
         let bus = self.bus.spawn(init)?;
         let worker = thread::Builder::new()
             .name("sandpad-portal".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let setup = Endpoint::new(&bus, self.control, self.launches);
+                    let setup = Endpoint::new(&bus, self.control, self.launches, files);
                     let endpoint = match bounded(setup).await {
                         Ok(endpoint) => endpoint,
                         Err(error) => {
@@ -131,6 +141,9 @@ impl Bridge {
                     }
                     drop(bus);
                 });
+                // A filesystem operation on a FUSE bind may outlive the
+                // client. It must not delay SIGTERM or owner shutdown.
+                runtime.shutdown_background();
             })?;
         let running = Running {
             stop: Some(stop),
@@ -161,10 +174,11 @@ impl Endpoint {
         bus: &bus::Bus,
         listener: UnixListener,
         launches: Launches,
+        files: Option<screenshot::View>,
     ) -> Result<Self, Error> {
         let control = tokio::net::UnixListener::from_std(listener)?;
         let (connection, messages) = bus.reserve().await?;
-        let requests = request::Requests::new(connection).await?;
+        let requests = request::Requests::new(connection, files).await?;
         Ok(Self {
             control,
             messages,

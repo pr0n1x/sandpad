@@ -11,7 +11,7 @@ import dbus.service
 from gi.repository import GLib
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-launcher, root, client, limit = sys.argv[1:]
+launcher, root, client, screenshot_client, limit = sys.argv[1:]
 timeout = int(limit)
 service = 'org.freedesktop.portal.Desktop'
 path = '/org/freedesktop/portal/desktop'
@@ -53,6 +53,23 @@ class Mock(dbus.service.FallbackObject):
             connection.send_message(signal)
         return handle
 
+    @dbus.service.method('org.freedesktop.portal.Screenshot', in_signature='sa{sv}',
+                         out_signature='o', sender_keyword='sender', connection_keyword='connection')
+    def Screenshot(self, mode, options, sender=None, connection=None):
+        token = options.pop('handle_token')
+        expected = {'interactive': True, 'modal': False}
+        if mode == 'automatic':
+            expected = {}
+        if mode == 'explicit':
+            expected = {'interactive': False}
+        assert options == expected, options
+        handle = path + '/request/' + sender[1:].replace('.', '_') + '/' + token
+        signal = dbus.lowlevel.SignalMessage(handle, request, 'Response')
+        signal.set_destination(sender)
+        signal.append(int(mode == 'cancel'), {'uri': files[mode].as_uri()}, signature='ua{sv}')
+        connection.send_message(signal)
+        return handle
+
     @dbus.service.method(request, in_signature='', out_signature='',
                          path_keyword='handle', sender_keyword='sender')
     def Close(self, handle=None, sender=None):
@@ -78,6 +95,27 @@ def run(mode, app='original'):
                    env=environment, timeout=timeout * 2, check=True)
 
 
+home = Path(root) / 'home'
+files = {
+    'mirror': home / 'Shots/a #.png',
+    'shared': home / 'shared/read only.png',
+    'outside': Path(root) / 'local.png',
+    'escape': home / 'escape/escape.png',
+    'shadow': home / 'shadow/blocked.png',
+    'cancel': home / 'Shots/cancelled.png',
+    'automatic': home / 'automatic.png',
+    'explicit': home / 'explicit.png',
+}
+for source in files.values():
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('host screenshot')
+(home / 'alias').symlink_to(home / 'shared')
+files['alias'] = home / 'alias/read only.png'
+files['symlink'] = home / 'symlink.png'
+files['symlink'].symlink_to(files['mirror'])
+(home / '.config').mkdir()
+(home / '.config/user-dirs.dirs').write_text('XDG_PICTURES_DIR="$HOME/Изображения"\n')
+
 loop = GLib.MainLoop()
 thread = threading.Thread(target=loop.run, daemon=True)
 thread.start()
@@ -85,6 +123,9 @@ owner = subprocess.Popen(command + ['sh', '-c', 'echo ready; read end'], env=env
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 try:
     assert select.select([owner.stdout], [], [], timeout)[0] and owner.stdout.readline() == b'ready\n'
+    mismatch = subprocess.run([launcher, '-a', 'screenshot', *command[3:], 'true'],
+                              capture_output=True, timeout=timeout, env=environment)
+    assert mismatch.returncode and b'-a colorpick' in mismatch.stderr
     run('absent')
     host, mock = serve()
     run('rejected', 'rejected')
@@ -106,6 +147,26 @@ try:
     host, mock = serve()
     run('replacement')
     assert calls[-1][1] != calls[0][1] and calls[-1][2] == 'original'
+    # Different spellings of the same grant share a named sandbox.
+    named = [launcher, '-b', root + '/screens', '-z', 'same', '-a']
+    holding = subprocess.Popen(named + ['screenshot,colorpick', 'sh', '-c',
+                                        'echo ready; read end'], env=environment,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert select.select([holding.stdout], [], [], timeout)[0]
+        assert holding.stdout.readline() == b'ready\n'
+        subprocess.run(named + ['screenshot', 'true'], env=environment, timeout=timeout, check=True)
+        stronger = subprocess.run(named + ['screenshot:noninteractive', 'true'],
+                                  env=environment, timeout=timeout, capture_output=True)
+        assert stronger.returncode and b'screenshot:noninteractive' in stronger.stderr
+    finally:
+        holding.communicate(b'end\n', timeout=timeout)
+    for mode, grant in [('interactive', 'screenshot,colorpick'), ('noninteractive', 'screenshot:noninteractive')]:
+        args = [launcher, '-s', '-a', grant, '-b', root + '/screens', '-r', str(home / 'alias')]
+        subprocess.run(args + ['/usr/bin/python3', '-c', screenshot_client, limit, mode],
+                       timeout=timeout * 2, env=environment, check=True)
+    assert all(source.read_text() == 'host screenshot' for source in files.values())
+    assert not (home / 'shared/escape.png').exists()
 finally:
     owner.terminate()
     owner.wait(timeout=timeout)

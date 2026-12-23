@@ -2,6 +2,7 @@
 //! original private connection can cancel a request or receive its result.
 
 use super::host::{Host, Peer};
+use super::screenshot::View;
 use super::{Application, Error, Launches, DESTINATION, OBJECT};
 use crate::util::warn;
 use futures_lite::StreamExt;
@@ -36,6 +37,7 @@ pub(super) struct Requests {
     bus: Connection,
     host: Arc<Mutex<Host>>,
     pending: HashMap<Key, oneshot::Sender<()>>,
+    files: Option<Arc<View>>,
 }
 
 pub(super) async fn watch_names(bus: &Connection, name: Option<&str>) -> Result<(), Error> {
@@ -66,12 +68,13 @@ fn ownership_change(message: &Message) -> Option<(String, String, String)> {
 }
 
 impl Requests {
-    pub(super) async fn new(bus: Connection) -> Result<Self, Error> {
+    pub(super) async fn new(bus: Connection, files: Option<View>) -> Result<Self, Error> {
         watch_names(&bus, None).await?;
         Ok(Self {
             bus,
             host: Arc::default(),
             pending: HashMap::new(),
+            files: files.map(Arc::new),
         })
     }
 
@@ -146,12 +149,20 @@ impl Requests {
             ("org.freedesktop.DBus.Introspectable", "Introspect")
                 if message.body().deserialize::<()>().is_ok() =>
             {
-                return Ok(self.bus.reply(&header, &include_str!("picker.xml")).await?);
+                let xml = if self.files.is_some() {
+                    include_str!("screenshot.xml")
+                } else {
+                    include_str!("picker.xml")
+                };
+                return Ok(self.bus.reply(&header, &xml).await?);
             }
-            (SCREENSHOT, "PickColor") => (),
+            (SCREENSHOT, "PickColor" | "Screenshot") => (),
             _ => return Ok(denied().await?),
         }
         let Ok((parent, mut options)) = message.body().deserialize::<(String, Options)>() else {
+            return Ok(denied().await?);
+        };
+        let Some(capture) = Capture::parse(member, &mut options, self.files.as_ref()) else {
             return Ok(denied().await?);
         };
         let token = match options.remove("handle_token") {
@@ -188,7 +199,8 @@ impl Requests {
         };
         let (cancel, closed) = oneshot::channel();
         self.pending.insert(key, cancel);
-        let request = Picker {
+        let request = CaptureRequest {
+            capture,
             bus: self.bus.clone(),
             host: self.host.clone(),
             app: app.clone(),
@@ -197,7 +209,7 @@ impl Requests {
         };
         tokio::spawn(async move {
             if let Err(error) = request.run(message, closed).await {
-                warn(format!("portal picker: {error}"));
+                warn(format!("portal capture: {error}"));
             }
         });
         Ok(())
@@ -215,7 +227,85 @@ fn handle(sender: &str, token: &str) -> String {
     format!("{OBJECT}/request/{name}/{token}")
 }
 
-struct Picker {
+enum Capture {
+    Color,
+    Screenshot {
+        files: Arc<View>,
+        interactive: Option<bool>,
+        modal: Option<bool>,
+    },
+}
+
+impl Capture {
+    fn parse(member: &str, options: &mut Options, files: Option<&Arc<View>>) -> Option<Self> {
+        if member == "PickColor" {
+            return Some(Self::Color);
+        }
+        let files = files?.clone();
+        let interactive = options
+            .remove("interactive")
+            .map(bool::try_from)
+            .transpose()
+            .ok()?;
+        if !files.permits(interactive.unwrap_or(false)) {
+            return None;
+        }
+        let modal = options
+            .remove("modal")
+            .map(bool::try_from)
+            .transpose()
+            .ok()?;
+        Some(Self::Screenshot {
+            files,
+            interactive,
+            modal,
+        })
+    }
+
+    fn method(&self, options: &mut HashMap<&str, Value<'_>>) -> &'static str {
+        match self {
+            Self::Color => "PickColor",
+            Self::Screenshot {
+                interactive, modal, ..
+            } => {
+                if let Some(value) = interactive {
+                    options.insert("interactive", Value::from(*value));
+                }
+                if let Some(value) = modal {
+                    options.insert("modal", Value::from(*value));
+                }
+                "Screenshot"
+            }
+        }
+    }
+
+    async fn result(&self, mut results: Options) -> Result<Options, Error> {
+        if let Self::Screenshot { files, .. } = self {
+            let uri = String::try_from(results.remove("uri").ok_or(Error::Response)?)
+                .map_err(|_| Error::Response)?;
+            let files = files.clone();
+            // Dropping the response future also cancels a copy already
+            // queued on a blocking worker, before its atomic publication.
+            let (active, guard) = oneshot::channel::<()>();
+            let local =
+                tokio::task::spawn_blocking(move || files.translate(&uri, || active.is_closed()))
+                    .await??;
+            drop(guard);
+            let value = OwnedValue::try_from(Value::from(local)).map_err(|_| Error::Response)?;
+            return Ok(HashMap::from([("uri".into(), value)]));
+        }
+        let color = results.remove("color").ok_or(Error::Response)?;
+        let (r, g, b) = <(f64, f64, f64)>::try_from(color).map_err(|_| Error::Response)?;
+        if ![r, g, b].iter().all(|value| (0.0..=1.0).contains(value)) {
+            return Err(Error::Response);
+        }
+        let value = OwnedValue::try_from(Value::from((r, g, b))).map_err(|_| Error::Response)?;
+        Ok(HashMap::from([("color".into(), value)]))
+    }
+}
+
+struct CaptureRequest {
+    capture: Capture,
     bus: Connection,
     host: Arc<Mutex<Host>>,
     app: Application,
@@ -229,20 +319,21 @@ struct Dialog {
     messages: MessageStream,
 }
 
-impl Picker {
+impl CaptureRequest {
     async fn open(&self) -> Result<Dialog, Error> {
         let peer = self.host.lock().await.peer(&self.app).await?;
         // A fast portal can signal before its method reply arrives.
         let messages = MessageStream::from(&peer.bus);
         let token = nonce()?;
-        let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+        let mut options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+        let method = self.capture.method(&mut options);
         let result = peer
             .bus
             .call_method(
                 Some(&peer.owner),
                 OBJECT,
                 Some(SCREENSHOT),
-                "PickColor",
+                method,
                 &(&self.parent, options),
             )
             .await?;
@@ -277,8 +368,9 @@ impl Picker {
             return Err(error.into());
         }
         let (status, result) = tokio::select! {
+            biased;
             _ = closed => return dialog.close().await,
-            response = dialog.response() => match response {
+            response = dialog.response(&self.capture) => match response {
                 Ok(response) => response,
                 Err(error) => {
                     warn(format!("portal response: {error}"));
@@ -314,7 +406,7 @@ impl Dialog {
         Ok(())
     }
 
-    async fn response(&mut self) -> Result<(u32, Options), Error> {
+    async fn response(&mut self, capture: &Capture) -> Result<(u32, Options), Error> {
         while let Some(message) = self.messages.next().await {
             let message = message?;
             if let Some((name, old, _new)) = ownership_change(&message) {
@@ -336,18 +428,11 @@ impl Dialog {
             if !message.data().fds().is_empty() {
                 return Err(Error::Response);
             }
-            let (status, mut results) = message.body().deserialize::<(u32, Options)>()?;
+            let (status, results) = message.body().deserialize::<(u32, Options)>()?;
             if status != 0 {
                 return Ok((status.min(FAILURE), Options::new()));
             }
-            let color = results.remove("color").ok_or(Error::Response)?;
-            let (r, g, b) = <(f64, f64, f64)>::try_from(color).map_err(|_| Error::Response)?;
-            if ![r, g, b].iter().all(|value| (0.0..=1.0).contains(value)) {
-                return Err(Error::Response);
-            }
-            let value =
-                OwnedValue::try_from(Value::from((r, g, b))).map_err(|_| Error::Response)?;
-            return Ok((0, HashMap::from([("color".into(), value)])));
+            return Ok((0, capture.result(results).await?));
         }
         Err(Error::Disconnected)
     }

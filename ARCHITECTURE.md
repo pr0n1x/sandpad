@@ -72,7 +72,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/profile.rs         named options, confirmation and atomic file replacement
-  src/portal/            private portal bus, launch attribution, host peers and picker requests
+  src/portal/            private portal bus, launch attribution, host peers and screenshot handling
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -375,7 +375,7 @@ cgroup of that process. The host checks the descriptor on both sides of
 the procfs lookup to detect exit and PID reuse. Missing credentials and
 unregistered scopes fail the lookup.
 
-With `-a colorpick` the launcher re-execs in a fresh
+With a desktop capture grant the launcher re-execs in a fresh
 `systemd-run --user --scope` before taking locks. It checks the unit in
 procfs. The owner records the initial launch. Each join, including the
 first command with `-Z`, registers over an abstract Unix socket in the
@@ -396,15 +396,33 @@ verifies the owner and process descriptor before reporting readiness.
 The owner stops the worker and reaps the bus on exit. Losing the local
 endpoint stops the sandbox.
 
-The bridge handles picker properties locally and validates PickColor
+The bridge handles properties locally and validates PickColor or Screenshot
 before opening a host connection for that identity. It pins the portal's
 unique name and calls Registry.Register for explicit IDs. A failed
 registration discards that connection. A later request checks the live
 owner and reconnects as needed. Each dialog has a fresh host token and a
 private path scoped to its caller. The bridge listens before sending the
-call, checks the response sender, destination, path and RGB triple, and
+call, checks the response sender, destination, path and result type, and
 unicasts the result. It rejects descriptors. Close or caller disconnect
 cancels the host request. Losing the host portal fails pending dialogs.
+
+### Screenshot files
+
+A successful Screenshot response supplies one local file URI. A blocking
+worker opens the regular source by descriptor. The bridge pins the
+sandbox init's procfs directory before releasing bwrap and uses its root
+to check the effective mounts. It compares the readable file's device
+and inode, including for explicit bind aliases and paths under the box
+home. PickColor only returns an RGB triple.
+
+For a private copy, the worker verifies the backing home or private tmpfs
+and descends one directory descriptor at a time with `openat2`. Symlinks
+and mount crossings are refused. For paths outside the host home and
+`/tmp`, it reads the pictures directory from bounded data files, first
+in the box and then on the host. An unnamed `O_TMPFILE` inode holds the
+copy until `linkat` publishes a free filename. Cancellation drops the
+staging file. The worker checks that the published file is visible in the
+sandbox before returning its escaped URI.
 
 ## The daemon (`-Z`)
 

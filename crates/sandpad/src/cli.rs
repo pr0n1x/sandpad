@@ -237,7 +237,7 @@ repeatable. SPEC is one of
     )]
     pub x11_flag: bool,
 
-    /// Allow camera, usb, x11, root, docker, colorpick
+    /// Grant access to devices and host services
     #[arg(
         short = 'a',
         long = "allow",
@@ -256,6 +256,8 @@ Known permissions:
            dialog per request); root means the box's own system
            layer, never the host
   colorpick  pick a color through the desktop portal
+  screenshot  interactive screenshots and color picking
+  screenshot:noninteractive  also accept non-interactive requests
   docker   Docker API proxy with box bind paths. Trusted apps only,
            the daemon can control the host. Automatic for the
            system Docker CLI launched directly."
@@ -327,6 +329,9 @@ pub enum Permission {
     Root,
     Docker,
     Colorpick,
+    Screenshot,
+    #[value(name = "screenshot:noninteractive")]
+    ScreenshotNoninteractive,
 }
 
 /// One -l: `auto` and `none` replace what came before, port specs add up.
@@ -716,7 +721,25 @@ impl Cli {
     }
 
     pub fn colorpick(&self) -> bool {
-        self.permits(Permission::Colorpick)
+        self.permits(Permission::Colorpick) || self.screenshot()
+    }
+
+    pub fn screenshot(&self) -> bool {
+        self.permits(Permission::Screenshot) || self.noninteractive()
+    }
+
+    pub fn noninteractive(&self) -> bool {
+        self.permits(Permission::ScreenshotNoninteractive)
+    }
+
+    pub(crate) fn capture_grant(&self) -> Option<&'static str> {
+        if self.noninteractive() {
+            Some("screenshot:noninteractive")
+        } else if self.screenshot() {
+            Some("screenshot")
+        } else {
+            self.colorpick().then_some("colorpick")
+        }
     }
 
     pub fn docker(&self) -> bool {
@@ -739,10 +762,10 @@ impl Cli {
             (self.usb(), "usb"),
             (self.askroot(), "root"),
             (self.docker(), "docker"),
-            (self.colorpick(), "colorpick"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
+        .chain(self.capture_grant())
         .collect()
     }
 
@@ -1287,6 +1310,23 @@ mod tests {
         bad.profile = None;
         bad.inherit(Cli::default());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn capture_permissions_keep_only_the_strongest_grant() {
+        for value in ["colorpick", "screenshot", "screenshot:noninteractive"] {
+            let opts = parse_ok(&["-a", value, "-a", "colorpick", "app"]);
+            assert!(opts.colorpick());
+            assert_eq!(opts.grants(), [value]);
+            assert_eq!(opts.screenshot(), value != "colorpick");
+            assert_eq!(opts.noninteractive(), value == "screenshot:noninteractive");
+        }
+        let opts = parse_ok(&["-a", "screenshot:noninteractive,screenshot", "app"]);
+        assert_eq!(opts.grants(), ["screenshot:noninteractive"]);
+        assert_eq!(
+            parse_err(&["-a", "screenshot:silent", "app"]).exit_status_code(),
+            2
+        );
     }
 
     #[test]

@@ -708,7 +708,9 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.root, "--root");
         flag(snap, "--snap");
         flag(opts.askroot(), "-a root");
-        flag(identity.is_some(), "-a colorpick");
+        if let Some(grant) = opts.capture_grant() {
+            flag(true, &format!("-a {grant}"));
+        }
         if let Some(socket) = &docker_socket {
             flag(true, "-a docker");
             flag(true, &format!("DOCKER_HOST=unix://{}", socket.display()));
@@ -940,6 +942,8 @@ pub fn run() -> Result<ExitCode, RunError> {
             portal::Bridge::bind(
                 &runtime,
                 keep.is_none().then_some(app),
+                opts.screenshot()
+                    .then(|| portal::Files::new(&home, &bx.home, &bound, opts.noninteractive())),
                 opts.root,
                 &mut args,
             )

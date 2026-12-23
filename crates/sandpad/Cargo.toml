@@ -42,7 +42,7 @@ tempfile = "3"
 toml_edit = "0.25"
 futures-lite = "2"
 zbus = "5.19"
-rustix = { version = "1", features = ["net", "process"] }
+rustix = { version = "1", features = ["net", "process", "fs"] }
 
 [lints]
 workspace = true

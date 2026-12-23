@@ -179,6 +179,8 @@ pub struct Draft {
     pub askroot: bool,
     pub docker: bool,
     pub colorpick: bool,
+    pub screenshot: bool,
+    pub noninteractive: bool,
     pub root: bool,
     pub snap: bool,
     /// --own paths: no field of their own yet, kept as the launcher has them
@@ -409,6 +411,8 @@ impl Draft {
             askroot: false,
             docker: false,
             colorpick: false,
+            screenshot: false,
+            noninteractive: false,
             root: false,
             snap: false,
             own: Vec::new(),
@@ -494,6 +498,8 @@ impl Draft {
         self.askroot = o.askroot();
         self.docker = o.docker();
         self.colorpick = o.colorpick();
+        self.screenshot = o.screenshot();
+        self.noninteractive = o.noninteractive();
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
@@ -638,7 +644,12 @@ impl Draft {
             (self.usb, Permission::Usb),
             (self.askroot, Permission::Root),
             (self.docker, Permission::Docker),
-            (self.colorpick, Permission::Colorpick),
+            (self.colorpick && !self.screenshot, Permission::Colorpick),
+            (
+                self.screenshot && !self.noninteractive,
+                Permission::Screenshot,
+            ),
+            (self.noninteractive, Permission::ScreenshotNoninteractive),
         ]
         .iter()
         .filter_map(|(on, permission)| on.then_some(*permission))
@@ -1344,13 +1355,49 @@ impl Draft {
                 ))
                 .child(row(
                     "Desktop",
-                    check(
-                        "colorpick",
-                        "Pick a color  -a colorpick",
-                        self.colorpick,
-                        cx,
-                        |d, v| d.colorpick = v,
-                    ),
+                    h_flex()
+                        .items_center()
+                        .gap_4()
+                        .child(check(
+                            "colorpick",
+                            "Pick a color",
+                            self.colorpick,
+                            cx,
+                            |d, v| {
+                                d.colorpick = v;
+                                if !v {
+                                    d.screenshot = false;
+                                    d.noninteractive = false;
+                                }
+                            },
+                        ))
+                        .child(check(
+                            "screenshot",
+                            "Screenshots",
+                            self.screenshot,
+                            cx,
+                            |d, v| {
+                                d.screenshot = v;
+                                if v {
+                                    d.colorpick = true;
+                                } else {
+                                    d.noninteractive = false;
+                                }
+                            },
+                        ))
+                        .child(check(
+                            "noninteractive",
+                            "Allow non-interactive",
+                            self.noninteractive,
+                            cx,
+                            |d, v| {
+                                d.noninteractive = v;
+                                if v {
+                                    d.screenshot = true;
+                                    d.colorpick = true;
+                                }
+                            },
+                        )),
                 ))
                 .child(row(
                     "Docker",

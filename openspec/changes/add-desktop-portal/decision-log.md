@@ -197,3 +197,12 @@
 - **Decision:** Start an owner-managed dbus-daemon while bwrap is blocked. Verify its credentials and reserve the service name before releasing the app. Use a host-network abstract socket with peer credentials and a peer process descriptor for joins. Match the private daemon's user namespace to the app for --root. Keep the host portal connection lazy and pin its unique owner.
 - **Alternatives:** An app-writable bus configuration or a race to acquire the name after startup permits impersonation. Running the bus under the host UID for --root fails EXTERNAL authentication for libdbus clients.
 - **Consequences:** Portal joins require SO_PEERPIDFD. The mounted directory exposes the socket alone. The bridge worker starts after the last helper fork. Host portal loss affects requests and local bus loss ends the sandbox.
+
+## D23 (2026-12-23) — Publish private screenshots from unnamed inodes
+
+- **Status:** accepted
+- **Decided by:** agent (assumption, confirm at review)
+- **Question:** How can the owner verify an effective mount and publish a complete file while the sandbox changes the target directory?
+- **Decision:** Pin the init process directory before release, inspect its mounted root through openat2, and compare readable device and inode pairs. Resolve private destinations through directory descriptors, excluding symlinks and mount crossings. Copy into O_TMPFILE and use linkat to publish an unused name.
+- **Alternatives:** Path prefixes miss shadowing. A named temporary file in a directory controlled by an app can be moved or replaced during a copy.
+- **Consequences:** Private copies require a filesystem supporting O_TMPFILE and hard links. Refuse an unsafe destination or unsupported filesystem. The original host file and existing destination names stay intact.

@@ -99,7 +99,7 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   bus stays private to the host. Each sandbox has its own session bus
   at `$XDG_RUNTIME_DIR/bus`. Apps in the same sandbox can find each other
   there. For example, Firefox uses the bus to ask its running instance
-  for a new window. With `-a colorpick` Sandpad also serves a filtered
+  for a new window. With a capture grant Sandpad also serves a filtered
   desktop portal on this bus.
   The webcam is not either, unless granted with `-a camera`, nor are USB
   and HID devices without `-a usb`.
@@ -164,8 +164,8 @@ for `-p NAME` and `--save-profile NAME`.
   `org.mozilla.firefox.sandpad.runet`. The ID accepts ASCII letters, digits,
   `_`, `+`, `-` and `.` and cannot begin with `-` or `.`.
   The editor previews the ID and uses the draft's target path when testing `%k`.
-  With `-a colorpick`, Sandpad registers the ID on the host portal connection
-  before the first picker request. The desktop entry must be installed
+  With a capture grant, Sandpad registers the ID on the host portal
+  connection before the first capture request. The desktop entry must be installed
   where the host portal can find it. A failed registration rejects that
   request. The file stays outside the box unless shared separately.
   The ID has no effect on which sandbox the command joins.
@@ -379,12 +379,30 @@ for `-p NAME` and `--save-profile NAME`.
   - `x11` — same as `-x`.
   - `colorpick` — let apps ask the desktop to select a pixel and return
     its RGB color through `org.freedesktop.portal.Screenshot.PickColor`.
-    For example, run `sandpad -a colorpick krita` with an app that uses
-    the portal. The grant covers every process in that sandbox. It gives
+    The grant covers every process in that sandbox. It gives
     no access to screenshots, screen sharing or other host services.
     The sandbox can start while the host portal is offline. A failed
     request can be retried after the desktop service returns. If the
     private bus or the local bridge cannot start, the app stays stopped.
+  - `screenshot` — allow color picking and screenshot requests that
+    explicitly set `interactive=true`. The desktop controls the dialog
+    and whether capture succeeds. Missing or false flags return `NotAllowed`.
+  - `screenshot:noninteractive` — also allow screenshot requests that omit
+    the flag or set it to false. Only use this for apps you trust to request
+    captures without interaction. Neither screenshot grant allows screen
+    sharing. Profiles and sandbox matching use the strongest requested
+    level, so `-a screenshot,colorpick` and `-a screenshot` are equivalent.
+
+    If the app can already read the captured file, even over a read-only
+    share, it receives the corresponding path in the sandbox. Otherwise
+    Sandpad copies it, preserving paths under the home directory or
+    `/tmp`. Private `/tmp` files disappear when the sandbox exits.
+    For other locations Sandpad uses `Screenshots` under the pictures
+    directory from the box's `~/.config/user-dirs.dirs`, then the host's
+    setting translated into the box home, then `~/Pictures/Screenshots`.
+    The original stays on the host. Existing files are kept and a collision
+    produces `shot (1).png`, `shot (2).png` and so on. A copy fails if
+    its destination would cross a symlink or another mount.
   - `docker` — give all processes in the sandbox access to the
     [Docker API](#docker-access) through a socket proxy that maps bind
     sources. **Trusted apps only.** A rootful daemon can control the host.
@@ -699,11 +717,12 @@ with `-r`.
 ## Requirements
 
 - `bubblewrap` (`apt install bubblewrap`)
-- `-a colorpick` needs a systemd user manager, `systemd-run` with
+- Desktop capture grants need a systemd user manager, `systemd-run` with
   `--expand-environment=no`, unified cgroups, a kernel providing
   `SO_PEERPIDFD` for joins, and `dbus-daemon` with `ProcessFD` support.
-  The host needs a desktop portal with a color picker. Explicit
-  `--desktop` IDs also need the portal Registry interface.
+  The desktop portal must support the requested method. Explicit
+  `--desktop` IDs also need the portal Registry interface. Screenshot
+  copies need a filesystem supporting `O_TMPFILE` and hard links.
 - `passt` (`apt install passt`) — only for `-n`/`--net`. No AppArmor setup
   needed: pasta only attaches to the netns bwrap already created, and joining
   an existing namespace isn't gated by the Ubuntu userns restriction.

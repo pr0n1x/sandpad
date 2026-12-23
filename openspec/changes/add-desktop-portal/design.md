@@ -72,7 +72,7 @@ returned by the host. Strip unknown tokens in transient mode. Let the host
 enforce persistent restoration for explicit persistent grants. Keep tokens
 out of logs, profiles and registry entries.
 
-### Screenshots (D6–D11, D20)
+### Screenshots (D6–D11, D20, D23)
 
 Check interactive before forwarding. PickColor has no file handling.
 Only accept a successful matching host reply with a local regular file.
@@ -83,7 +83,7 @@ other paths parse only the pictures value from user-dirs.dirs as data,
 constrain translated paths to the private home and append Screenshots.
 
 Use directory descriptors rooted at the selected private destination and
-refuse escapes, unsafe overmounts and symlink races. Stage a private file
+refuse escapes, unsafe overmounts and symlink races. Stage an unnamed private file
 and publish with no replacement, retrying numbered siblings before the
 extension. Clean up failed copies, preserve the original and return a
 properly escaped URI only after success.

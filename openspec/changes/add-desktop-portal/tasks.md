@@ -8,7 +8,7 @@
 
 ## 2. Capture and grants
 
-- [ ] 2.1 Implement color picking, interactive checks, mapped URIs and private copies. Test localization, concurrent collisions, symlinks, shadowed paths, cancellations and failed writes.
+- [x] 2.1 Implement color picking, interactive checks, mapped URIs and private copies. Test localization, concurrent collisions, symlinks, shadowed paths, cancellations and failed writes.
 - [ ] 2.2 Relay screencast sessions and PipeWire descriptors. Test transient token scope, mode downgrade, rotation, disconnect cleanup, persistent pass-through and host loss.
 - [ ] 2.3 Integrate normalized grants into CLI, profiles, editor and joins. Cover unknown modifiers, redundant permissions and incompatible named joins.
 - [ ] 2.4 Update README.md and ARCHITECTURE.md in the implementation commit. Verify examples, limits, lifecycle and failure messages against the code.
