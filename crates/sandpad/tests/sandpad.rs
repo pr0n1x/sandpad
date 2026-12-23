@@ -328,11 +328,11 @@ fn the_session_bus_is_private_and_works() {
     assert_eq!(lines(&o), ["bus", "1"]);
     let mut a = hold(
         &s,
-        &[],
+        &["-z", "shared", "--desktop", "firefox-runet.desktop"],
         &format!("{id} > /tmp/id; echo ready; exec sleep 30"),
     );
     let o = s.sh(
-        &[],
+        &["-z", "shared", "--desktop", "firefox-links.desktop"],
         &format!("[ \"$({id})\" = \"$(cat /tmp/id)\" ] && echo same || echo other"),
     );
     assert_eq!(lines(&o), ["same"], "a joined run is on the sandbox's bus");
@@ -946,6 +946,13 @@ fn a_run_like_a_running_sandbox_joins_it() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     let s = Scratch::new("join");
     let mut a = hold(&s, &[], "touch /tmp/from-a; echo ready; exec sleep 30");
+    let entry = s.path("home/org.mozilla.firefox.runet.desktop");
+    fs::write(&entry, "[Desktop Entry]\nName=Firefox\n").unwrap();
+    let desktop = s.sh(
+        &["--desktop", &entry],
+        "test -e /tmp/from-a && test ! -e \"$HOME/org.mozilla.firefox.runet.desktop\" && echo shared",
+    );
+    assert_eq!(lines(&desktop), ["shared"]);
     // same box, same options: inside that sandbox — its /tmp, processes and
     // hostname; as the real uid, with bwrap's environment edits, without
     // capabilities, in the -c directory
@@ -2180,6 +2187,28 @@ fn save_profile(s: &Scratch, args: &[&str], reply: &str) -> Output {
         .unwrap();
     wait_for(&mut child, GONE_TIMEOUT);
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn desktop_location_is_checked_after_profile_overrides() {
+    let s = Scratch::new("desktop-profile");
+    let file = s.home().join("sandpad/profile.toml");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "[work]\ndesktop = 'bad'\n").unwrap();
+    let bad = s.sh(&["-p", "work"], "exit 0");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("--desktop"));
+    assert!(!s.box_dir().exists());
+    let entry = "file:///My%20Apps/org.mozilla.firefox.runet.desktop";
+    let saved = save_profile(
+        &s,
+        &["--desktop", entry, "-p", "work", "--save-profile", "copy"],
+        "yes\n",
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    assert!(fs::read_to_string(file)
+        .unwrap()
+        .contains(&format!("desktop = \"{entry}\"")));
 }
 
 #[test]

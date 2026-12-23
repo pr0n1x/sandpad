@@ -231,13 +231,30 @@ impl Launch {
     }
 }
 
-/// The command an `Exec` line runs when nothing is opened with it: its
-/// arguments without the field codes, `%%` read as a percent sign.
-pub fn command(exec: &str) -> Vec<String> {
+fn expand(arg: &str, desktop: &str) -> Option<String> {
+    match arg {
+        "%k" => Some(desktop.to_owned()),
+        code if is_field_code(code) => None,
+        _ => Some(arg.replace("%%", "%")),
+    }
+}
+
+/// Check the same value that the desktop will pass to the launcher.
+pub fn desktop_id(
+    mut opts: Cli,
+    target: &std::path::Path,
+) -> Result<Option<String>, cli::CliError> {
+    if let Some(location) = &mut opts.desktop {
+        *location = expand(location, &target.to_string_lossy()).unwrap_or_default();
+    }
+    opts.desktop_id()
+}
+
+/// Test launches have a desktop entry, even when no files or URLs are opened.
+pub fn command(exec: &str, desktop: &str) -> Vec<String> {
     split(exec)
         .into_iter()
-        .filter(|a| !is_field_code(a))
-        .map(|a| a.replace("%%", "%"))
+        .filter_map(|arg| expand(&arg, desktop))
         .collect()
 }
 
@@ -265,10 +282,31 @@ mod tests {
     #[test]
     fn command_drops_field_codes() {
         assert_eq!(
-            command("env A=1 sandpad -b \"my box\" app --zoom=50%% %U"),
+            command(
+                "env A=1 sandpad -b \"my box\" app --zoom=50%% %U",
+                "test.desktop"
+            ),
             ["env", "A=1", "sandpad", "-b", "my box", "app", "--zoom=50%"]
         );
-        assert!(command("%f").is_empty());
+        assert!(command("%f", "test.desktop").is_empty());
+    }
+
+    #[test]
+    fn desktop_entry_expands_once_only_at_launch() {
+        let exec = "sandpad --desktop %k -p runet firefox %U";
+        let saved = Launch::parse(exec).unwrap().to_exec();
+        assert_eq!(saved, exec);
+        let path = "/home/me/Apps %%/org.mozilla.firefox.runet.desktop";
+        let launch = Launch::parse(&saved).unwrap();
+        assert_eq!(
+            desktop_id(launch.opts, path.as_ref()).unwrap().as_deref(),
+            Some("org.mozilla.firefox.runet")
+        );
+        assert_eq!(
+            command(&saved, path),
+            ["sandpad", "--desktop", path, "-p", "runet", "firefox"]
+        );
+        assert_eq!(command("app %%k %F", path), ["app", "%k"]);
     }
 
     #[test]

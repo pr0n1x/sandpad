@@ -131,8 +131,8 @@ fn settings(name: &str, table: &Table) -> Result<Cli, ProfileError> {
                     .join(",");
                 args.push(format!("--{key}={list}"));
             }
-            "box" | "timezone" | "zygote" | "chdir" | "ip-route" | "ip6-route" | "listen"
-            | "bind" | "workdir" | "ro-bind" | "own" => {
+            "box" | "desktop" | "timezone" | "zygote" | "chdir" | "ip-route" | "ip6-route"
+            | "listen" | "bind" | "workdir" | "ro-bind" | "own" => {
                 args.push(format!("--{key}={}", string()?));
             }
             _ => return Err(invalid(format!("unknown setting '{field}'"))),
@@ -159,6 +159,7 @@ fn profile_table(opts: &Cli) -> Table {
 
     for (name, setting) in [
         ("box", &opts.box_),
+        ("desktop", &opts.desktop),
         ("timezone", &opts.timezone),
         ("zygote", &opts.zygote),
         ("chdir", &opts.chdir),

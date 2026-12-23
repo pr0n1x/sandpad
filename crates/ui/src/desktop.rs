@@ -2,6 +2,7 @@
 //! lines, localized keys and group order survive a round trip), plus the
 //! scans the UI runs: the user's sandboxed launchers and the system's apps.
 
+pub use sandpad::cli::valid_desktop_id as valid_id;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -284,16 +285,6 @@ pub fn application_dirs() -> Vec<PathBuf> {
         }
     }
     dirs.into_iter().filter(|d| d.is_dir()).collect()
-}
-
-/// A desktop file id this app writes: a plain file name, nothing a path
-/// or a shell would read into.
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with(['.', '-'])
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
 }
 
 /// Why a launcher was not written.

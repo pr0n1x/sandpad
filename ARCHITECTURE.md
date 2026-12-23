@@ -131,7 +131,11 @@ process's exit ([How a run fails](#how-a-run-fails)).
 
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
    everything after it is the app's own. Apply the selected profile and
-   check overrides here. A profile save ends the run at this step.
+   check overrides here. `Cli::desktop_id` validates the effective
+   `--desktop` value on the host. It decodes the final segment of a local
+   file URI or takes the literal filename of a path, then removes the
+   final `.desktop` suffix. The ID stays outside the sandbox shape.
+   A profile save ends the run at this step.
 2. **Resolve the app** to an absolute path before changing directories.
    For a relative executable, `app_path` keeps the invocation path when
    both it and its target are shared by explicit binds and the normalized
@@ -736,7 +740,9 @@ configuration of its own:
   are read by `cli::parse` and written by `Cli::to_args`, which resolve
   nothing against the filesystem: a launcher whose directory is gone
   still loads. The editor keeps profile references and explicit overrides
-  such as `--dns inherit` and `-l auto` until launch.
+  such as `--dns inherit` and `-l auto` until launch. A test launch
+  expands standalone `%k` to the draft's target path as one argument.
+  Saving keeps the field code in the Exec line.
 - `desktop.rs` is a line-preserving `.desktop` reader and writer;
 - `editor.rs` is the form; `rules.rs` holds per-program prefills (window
   class, browser flags); `icon.rs` badges icons; `run.rs` launches.
@@ -744,7 +750,7 @@ configuration of its own:
 A failure is a value here too: `desktop` returns `DesktopError`, `icon`
 `IconError`, `run` its own `RunError` (of a test launch, not the
 launcher library's), and saving a draft `SaveError`, which holds the
-draft's own checks and takes `CliError` from network validation,
+draft's own checks and takes `CliError` from network and desktop entry validation,
 `DesktopError` and `IconError` with
 `#[from]`. The window
 shows each in a notification as one line, the error and its causes

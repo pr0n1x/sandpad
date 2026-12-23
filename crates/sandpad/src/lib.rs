@@ -95,22 +95,22 @@ pub fn run() -> Result<ExitCode, RunError> {
     let argv: Vec<String> = std::env::args().collect();
     let mut opts = cli::parse(argv.into_iter().skip(1).collect())?;
     let home = home()?;
-    if opts.profile.is_some() || opts.save_profile.is_some() {
-        let profiles = profile::Profiles::open(&home)?;
+    let profiles = (opts.profile.is_some() || opts.save_profile.is_some())
+        .then(|| profile::Profiles::open(&home))
+        .transpose()?;
+    if let Some(profiles) = &profiles {
         if let Some(name) = opts.profile.take() {
             opts.inherit(profiles.load(&name)?);
             opts.validate()?;
         }
-        if let Some(name) = opts.save_profile.take() {
-            if let Some(zone) = &opts.timezone {
-                timezone::validate(zone)?;
-            }
-            profiles.save(&name, &opts)?;
-            return Ok(ExitCode::SUCCESS);
-        }
     }
+    opts.desktop_id()?;
     if let Some(zone) = &opts.timezone {
         timezone::validate(zone)?;
+    }
+    if let (Some(profiles), Some(name)) = (profiles, opts.save_profile.take()) {
+        profiles.save(&name, &opts)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let bound = opts.binds()?;
     let own = opts.own();

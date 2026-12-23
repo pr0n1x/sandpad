@@ -140,7 +140,7 @@ build dependencies, source-only builds and Launchpad PPA uploads.
 ## Usage
 
 ```sh
-sandpad [-p|--profile NAME] [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-a|--allow LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [--desktop FILE] [-p|--profile NAME] [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-a|--allow LIST]... [--root] [--snap] /usr/bin/someapp [args...]
 sandpad [OPTIONS] --save-profile NAME
 sandpad [-b NAME|DIR] --reset-system
 ```
@@ -150,6 +150,22 @@ short reference, and `sandpad --version` for the installed version.
 Options stop at the app: everything after it is passed through verbatim.
 Use `--` before the app if its name starts with `-`. See [Profiles](#profiles)
 for `-p NAME` and `--save-profile NAME`.
+
+- `--desktop FILE` — identify the launcher by the filename of a local
+  desktop entry. In a desktop entry, use `%k` as a separate argument.
+
+  ```ini
+  Exec=sandpad --desktop %k -p runet firefox %U
+  ```
+
+  The desktop expands `%k` to the entry's path or URI. In a shell or a
+  profile, supply a path or local `file:` URI directly. For example,
+  `org.mozilla.firefox.sandpad.runet.desktop` gives the application ID
+  `org.mozilla.firefox.sandpad.runet`. The ID accepts ASCII letters, digits,
+  `_`, `+`, `-` and `.` and cannot begin with `-` or `.`.
+  The editor previews the ID and uses the draft's target path when testing `%k`.
+  Sandpad only derives and validates this ID. It does not expose the entry,
+  register with the host portal or change which sandbox the command joins.
 
 - `-i`, `--interactive` — drop `--new-session` so an interactive shell inside
   the sandbox gets job control (like `docker run -i`). Only safe when the

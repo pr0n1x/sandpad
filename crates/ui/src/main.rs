@@ -344,11 +344,13 @@ impl SandpadUi {
         if text(&d.program).is_empty() {
             return Err(SaveError::NoCommand);
         }
-        d.opts(cx).validate_network()?;
+        let opts = d.opts(cx);
+        opts.validate_network()?;
         let dir = desktop::user_applications_dir();
         let id = text(&d.id);
         // before anything is drawn or written: is the file name free?
-        desktop::target_for(&dir, &id, d.existing.as_deref())?;
+        let target = desktop::target_for(&dir, &id, d.existing.as_deref())?;
+        exec::desktop_id(opts, &target)?;
         if let Some((base, badge, out)) = d.badge_request(cx)? {
             icon::badge(&base, &badge, &out)?;
         }
@@ -388,7 +390,8 @@ impl SandpadUi {
             return;
         }
         let exec = d.launch(&[], cx).to_exec();
-        let mut started = match run::start(&exec) {
+        let command = exec::command(&exec, &d.target_path(cx).to_string_lossy());
+        let mut started = match run::start(&command) {
             Ok(started) => started,
             Err(error) => {
                 window.push_notification(
@@ -399,7 +402,7 @@ impl SandpadUi {
             }
         };
         window.push_notification(
-            Notification::info(exec::join(&exec::command(&exec))).title(format!("{name}: started")),
+            Notification::info(exec::join(&command)).title(format!("{name}: started")),
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {

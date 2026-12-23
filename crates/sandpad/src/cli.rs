@@ -3,6 +3,7 @@
 
 use crate::util::{absolute, realpath_e, realpath_m};
 use clap::{error::ErrorKind, CommandFactory, FromArgMatches, Parser};
+use percent_encoding::percent_decode_str;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -61,6 +62,16 @@ See README.md for details.",
     args_override_self = true
 )]
 pub struct Cli {
+    /// Identify the launcher by its desktop entry
+    #[arg(
+        long,
+        value_name = "FILE",
+        long_help = "Derive the application ID from a local .desktop path or file URI.
+Use --desktop %k in the launcher's Exec line. This grants no
+access to the file or the host session bus."
+    )]
+    pub desktop: Option<String>,
+
     /// Use NAME from ~/sandpad/profile.toml
     #[arg(short = 'p', long, value_name = "NAME", value_parser = profile_name)]
     pub profile: Option<String>,
@@ -365,6 +376,38 @@ impl std::fmt::Display for ListenSpec {
     }
 }
 
+/// The filename stem shared by the launcher and the desktop editor.
+pub fn valid_desktop_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with(['.', '-'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+}
+
+fn desktop_id_from_location(location: &str) -> Option<String> {
+    let name = location.rsplit('/').next()?;
+    let name = match location.split_once(':') {
+        Some((scheme, path)) if scheme.eq_ignore_ascii_case("file") => {
+            if !path.starts_with('/') || path.contains(['?', '#']) {
+                return None;
+            }
+            if let Some(authority) = path.strip_prefix("//") {
+                let (host, _) = authority.split_once('/')?;
+                if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                    return None;
+                }
+            }
+            // Decode only the last segment so an escaped slash cannot change the ID.
+            percent_decode_str(name).decode_utf8().ok()?
+        }
+        Some((scheme, _)) if !scheme.contains('/') => return None,
+        _ => name.into(),
+    };
+    let id = name.strip_suffix(".desktop")?;
+    valid_desktop_id(id).then(|| id.to_owned())
+}
+
 fn profile_name(name: &str) -> Result<String, String> {
     if name.trim().is_empty() || name.contains(char::is_control) {
         return Err("expected a nonblank profile name without control characters".into());
@@ -436,6 +479,7 @@ impl Cli {
 
     /// The caller supplies the command and any one-off actions.
     pub(crate) fn inherit(&mut self, defaults: Cli) {
+        self.desktop = self.desktop.take().or(defaults.desktop);
         self.box_ = self.box_.take().or(defaults.box_);
         self.zygote = self.zygote.take().or(defaults.zygote);
         self.chdir = self.chdir.take().or(defaults.chdir);
@@ -573,6 +617,22 @@ impl Cli {
         realpath_e(&PathBuf::from(&workdir.dir)).ok()
     }
 
+    /// Resolve after profile selection and desktop field expansion. The
+    /// entry's own filename identifies the launcher even for a symlink.
+    pub fn desktop_id(&self) -> Result<Option<String>, CliError> {
+        self.desktop
+            .as_deref()
+            .map(|location| {
+                desktop_id_from_location(location).ok_or_else(|| {
+                    CliError::Arguments(Cli::command().error(
+                        ErrorKind::ValueValidation,
+                        "--desktop expects a local .desktop path or file URI",
+                    ))
+                })
+            })
+            .transpose()
+    }
+
     /// --own PATH: paths of the sandbox, absolute
     pub fn own(&self) -> Vec<PathBuf> {
         self.own
@@ -692,6 +752,9 @@ impl Cli {
                 args.extend([flag.into(), value.into()]);
             }
         };
+        if let Some(file) = &self.desktop {
+            pair(&mut a, "--desktop", file);
+        }
         if let Some(name) = &self.profile {
             pair(&mut a, "-p", name);
         }
@@ -904,6 +967,38 @@ mod tests {
     }
 
     use crate::util::scratch;
+
+    #[test]
+    fn desktop_identity_uses_the_launcher_filename() {
+        for location in [
+            "org.mozilla.firefox.runet.desktop",
+            "/My Apps/org.mozilla.firefox.runet.desktop",
+            "file:///My%20Apps/org.mozilla.%66irefox.runet.desktop",
+            "file://localhost/apps/org.mozilla.firefox.runet.desktop",
+        ] {
+            let opts = parse_ok(&["--desktop", location, "firefox", "--desktop", "app"]);
+            assert_eq!(
+                opts.desktop_id().unwrap().as_deref(),
+                Some("org.mozilla.firefox.runet")
+            );
+            assert_eq!(opts.cmd, ["firefox", "--desktop", "app"]);
+            assert_eq!(opts.to_args(), ["--desktop", location]);
+        }
+        for invalid in [
+            "",
+            "%k",
+            ".desktop",
+            "foo.desktop/",
+            "file://remote/a.desktop",
+            "https://example.org/a.desktop",
+            "file:///a%2Fb.desktop",
+            "file:///a.desktop?query=b.desktop",
+            "/apps/%66oo.desktop",
+        ] {
+            let opts = parse_ok(&["--desktop", invalid, "app"]);
+            assert!(opts.desktop_id().is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn sandbox_settings_round_trip() {

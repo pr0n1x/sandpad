@@ -43,7 +43,7 @@ pub enum SaveError {
     #[error(transparent)]
     Desktop(#[from] crate::desktop::DesktopError),
     #[error(transparent)]
-    Network(#[from] sandpad::cli::CliError),
+    Options(#[from] sandpad::cli::CliError),
     #[error(transparent)]
     Icon(#[from] icon::IconError),
 }
@@ -154,6 +154,7 @@ pub struct Draft {
     pub program: Entity<InputState>,
 
     // sandbox
+    pub desktop: Entity<InputState>,
     pub profile: Entity<InputState>,
     pub box_mode: usize,
     pub box_name: Entity<InputState>,
@@ -380,6 +381,7 @@ impl Draft {
             badge_flag: choice(window, cx, flags, 0),
             badge_out: input(window, cx, "installed as", ""),
             program: input(window, cx, "/usr/bin/program", ""),
+            desktop: input(window, cx, "%k for this launcher, or a .desktop path", ""),
             profile: input(window, cx, "optional name from ~/sandpad/profile.toml", ""),
             box_mode: 0,
             box_name: input(window, cx, "box name, or a directory", ""),
@@ -471,6 +473,7 @@ impl Draft {
         self.ipv6 = o.ipv6;
         self.no_map_gw = o.no_map_gw;
         for (field, text) in [
+            (self.desktop.clone(), &o.desktop),
             (self.profile.clone(), &o.profile),
             (self.timezone.clone(), &o.timezone),
             (self.ip_route.clone(), &o.ip_route),
@@ -593,6 +596,7 @@ impl Draft {
             })
             .collect();
         let optional = |field| Some(value(field, cx)).filter(|s| !s.is_empty());
+        o.desktop = optional(&self.desktop);
         o.profile = optional(&self.profile);
         o.chdir = optional(&self.chdir);
         o.timezone = optional(&self.timezone);
@@ -1162,6 +1166,7 @@ impl Draft {
         let sandbox = section("Sandbox").child(
             v_flex()
                 .gap_3()
+                .child(row("Entry  --desktop", Input::new(&self.desktop)))
                 .child(row("Profile  -p", Input::new(&self.profile)))
                 .when(profile, |el| {
                     el.child(hint(
@@ -1503,6 +1508,11 @@ impl Draft {
         let preview = section("Result").child(
             v_flex()
                 .gap_3()
+                .children(match exec::desktop_id(launch.opts, &target) {
+                    Ok(Some(id)) => Some(hint(format!("Application ID  {id}"), cx)),
+                    Ok(None) => None,
+                    Err(error) => Some(hint(error.to_string(), cx)),
+                })
                 .child(
                     div()
                         .p_3()

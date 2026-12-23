@@ -1,5 +1,5 @@
 //! Running a launcher from the editor, the way the desktop would: the Exec
-//! line without its field codes, detached from the UI. What the command
+//! line with field codes expanded, detached from the UI. What the command
 //! says on stderr is kept, so a launch that fails can tell why.
 
 use std::fs::{self, File};
@@ -8,8 +8,6 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-
-use crate::exec;
 
 /// How much of the command's stderr a failure report shows.
 const TAIL: u64 = 1500;
@@ -72,8 +70,7 @@ fn nameless_file() -> std::io::Result<File> {
 }
 
 /// Start the command of an Exec line.
-pub fn start(exec_line: &str) -> Result<Started, RunError> {
-    let words = exec::command(exec_line);
+pub fn start(words: &[String]) -> Result<Started, RunError> {
     let Some((program, args)) = words.split_first() else {
         return Err(RunError::NoCommand);
     };
@@ -151,11 +148,12 @@ fn ended(status: ExitStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec;
     use std::time::{Duration, Instant};
 
     /// How the command of `exec_line` ended, as a notification says it.
     fn outcome(exec_line: &str) -> Result<(), String> {
-        let mut started = start(exec_line).unwrap();
+        let mut started = start(&exec::command(exec_line, "test.desktop")).unwrap();
         let limit = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(end) = started.poll() {
@@ -191,7 +189,11 @@ mod tests {
 
     #[test]
     fn a_missing_command_is_named() {
-        let refusal = |exec_line| start(exec_line).err().map(|error| crate::one_line(&error));
+        let refusal = |exec_line| {
+            start(&exec::command(exec_line, "test.desktop"))
+                .err()
+                .map(|error| crate::one_line(&error))
+        };
         assert_eq!(
             refusal("sandpad-no-such-command -x").as_deref(),
             Some("sandpad-no-such-command is not in PATH")
