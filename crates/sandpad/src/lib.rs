@@ -5,7 +5,9 @@
 mod askroot;
 mod boxdir;
 pub mod cli;
+mod dnd;
 mod docker;
+mod file_uri;
 mod join;
 mod net;
 mod owned;
@@ -38,6 +40,8 @@ pub enum RunError {
     Portal(#[from] portal::Error),
     #[error(transparent)]
     Docker(#[from] docker::DockerError),
+    #[error(transparent)]
+    Dnd(#[from] dnd::Error),
     #[error(transparent)]
     Profile(#[from] profile::ProfileError),
     #[error(transparent)]
@@ -391,6 +395,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     let pipes = (opts.net()
         || opts.usb()
         || opts.askroot()
+        || opts.dndwhost()
         || docker_socket.is_some()
         || identity.is_some())
     .then(net::Pipes::new)
@@ -573,14 +578,16 @@ pub fn run() -> Result<ExitCode, RunError> {
         runtime.clone().into_os_string(),
     ]);
     let wl = runtime.join(&wayland);
-    args.extend([
-        "--ro-bind".into(),
-        wl.clone().into_os_string(),
-        wl.into_os_string(),
-        "--setenv".into(),
-        "WAYLAND_DISPLAY".into(),
-        wayland.into(),
-    ]);
+    if opts.dndwhost() {
+        push(&mut args, &["--unsetenv", "WAYLAND_SOCKET"]);
+    } else {
+        args.extend([
+            "--ro-bind".into(),
+            wl.clone().into_os_string(),
+            wl.clone().into_os_string(),
+        ]);
+    }
+    args.extend(["--setenv".into(), "WAYLAND_DISPLAY".into(), wayland.into()]);
     for s in ["pipewire-0", "pulse"] {
         let p = runtime.join(s);
         args.extend([
@@ -733,6 +740,10 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.x11(), "-x");
         flag(opts.camera(), "-a camera");
         flag(opts.usb(), "-a usb");
+        flag(opts.dndwhost(), "-a dndwhost");
+        if opts.dndwhost() {
+            flag(true, &format!("WAYLAND_DISPLAY={}", wl.display()));
+        }
         let mut own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
         own.sort();
         own.dedup();
@@ -763,8 +774,11 @@ pub fn run() -> Result<ExitCode, RunError> {
             .iter()
             .map(|b| (b.ro, b.real.as_path(), b.symlink_from.as_deref()))
             .collect();
-        binds.sort();
-        binds.dedup();
+        // The relay must see the same effective mounts on every join.
+        if !opts.dndwhost() {
+            binds.sort();
+            binds.dedup();
+        }
         for (ro, real, from) in binds {
             shape.push(format!(
                 "{} {}",
@@ -929,6 +943,10 @@ pub fn run() -> Result<ExitCode, RunError> {
         })
         .transpose()?;
 
+    let dnd = opts
+        .dndwhost()
+        .then(|| dnd::Relay::bind(&runtime, wl, &home, &bx.home, &bound, &mut args))
+        .transpose()?;
     let docker = docker_socket
         .map(|socket| {
             docker::Proxy::bind(
@@ -992,6 +1010,7 @@ pub fn run() -> Result<ExitCode, RunError> {
                 usb: opts.usb(),
                 askroot: askroot_host,
                 docker,
+                dnd,
                 portal,
                 unroot: !app_wrap.is_empty(),
                 data_fds,

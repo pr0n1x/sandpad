@@ -178,6 +178,7 @@ pub struct Draft {
     pub usb: bool,
     pub askroot: bool,
     pub docker: bool,
+    pub dndwhost: bool,
     pub colorpick: bool,
     pub screenshot: bool,
     pub noninteractive: bool,
@@ -412,6 +413,7 @@ impl Draft {
             usb: false,
             askroot: false,
             docker: false,
+            dndwhost: false,
             colorpick: false,
             screenshot: false,
             noninteractive: false,
@@ -501,6 +503,7 @@ impl Draft {
         self.usb = o.usb();
         self.askroot = o.askroot();
         self.docker = o.docker();
+        self.dndwhost = o.dndwhost();
         self.colorpick = o.colorpick();
         self.screenshot = o.screenshot();
         self.noninteractive = o.noninteractive();
@@ -650,6 +653,7 @@ impl Draft {
             (self.usb, Permission::Usb),
             (self.askroot, Permission::Root),
             (self.docker, Permission::Docker),
+            (self.dndwhost, Permission::Dndwhost),
             (self.colorpick && !self.screenshot, Permission::Colorpick),
             (
                 self.screenshot && !self.noninteractive,
@@ -1439,6 +1443,16 @@ impl Draft {
                                 }
                             },
                         )),
+                ))
+                .child(row(
+                    "File drag and drop",
+                    check(
+                        "dndwhost",
+                        "Translate shared file paths on Wayland  -a dndwhost",
+                        self.dndwhost,
+                        cx,
+                        |d, v| d.dndwhost = v,
+                    ),
                 ))
                 .child(row(
                     "Docker",

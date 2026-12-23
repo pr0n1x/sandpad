@@ -2890,3 +2890,25 @@ fn portal_capture_filters_private_clients_and_recovers_on_a_mock_bus() {
     let status = wait_for(&mut test, SCENARIO_LIMIT);
     assert!(status.success(), "mock portal: {status}");
 }
+
+#[test]
+fn wayland_file_drops_through_a_private_compositor() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(
+        Path::new("/usr/bin/python3").is_file(),
+        "Python unavailable"
+    );
+    let s = Scratch::new("dnd");
+    const FIXTURE: &str = include_str!("dnd.py");
+    // Run the two halves of the fixture across the actual sandbox boundary.
+    let mut test = Command::new("/usr/bin/python3")
+        .args(["-c", FIXTURE, SANDPAD])
+        .arg(&s.dir)
+        .arg(GONE_TIMEOUT.as_secs().to_string())
+        .arg(FIXTURE)
+        .spawn()
+        .unwrap();
+    const SCENARIO_LIMIT: Duration = Duration::from_secs(60);
+    let status = wait_for(&mut test, SCENARIO_LIMIT);
+    assert!(status.success(), "Wayland compositor: {status}");
+}

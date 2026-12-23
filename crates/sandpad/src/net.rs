@@ -23,6 +23,8 @@ pub enum NetError {
     #[error(transparent)]
     Docker(#[from] crate::docker::DockerError),
     #[error(transparent)]
+    Dnd(#[from] crate::dnd::Error),
+    #[error(transparent)]
     Portal(#[from] crate::portal::Error),
     #[error("pipe")]
     Pipe { source: io::Error },
@@ -145,6 +147,7 @@ pub struct Helpers<'a> {
     /// -a root: the server for the sudo/pkexec shims inside
     pub askroot: Option<crate::askroot::Host>,
     pub docker: Option<crate::docker::Proxy>,
+    pub dnd: Option<crate::dnd::Relay>,
     pub portal: Option<crate::portal::Bridge>,
     /// Whether the command prefix creates a nested user namespace to map.
     pub unroot: bool,
@@ -681,6 +684,7 @@ pub fn run(
         usb,
         askroot,
         docker,
+        dnd,
         portal,
         unroot,
         data_fds,
@@ -777,6 +781,7 @@ pub fn run(
     let _portal_exit_on_drop = portal
         .map(|bridge| bridge.start(&child, child_pid))
         .transpose()?;
+    let _dnd_exit_on_drop = dnd.map(|relay| relay.start(child_pid)).transpose()?;
     let _docker_exit_on_drop = docker.map(|s| s.start()).transpose()?;
     if let Some(host) = askroot {
         host.start(child_pid);

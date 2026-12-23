@@ -2,24 +2,16 @@
 //! sandbox init's root describes the mounted view, including shadowed binds.
 
 use super::Error;
-use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use crate::file_uri::{file_uri, local_path};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// URI paths retain separators and unreserved bytes.
-const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'/')
-    .remove(b'.')
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'~');
 /// Keep reads of app-controlled settings bounded even on a growing file.
 const SETTINGS_LIMIT: u64 = 64 * 1024;
 /// Limit collision searches in directories populated by the app.
@@ -175,41 +167,6 @@ impl View {
         }
         Ok(file_uri(&inside))
     }
-}
-
-fn local_path(uri: &str) -> Option<PathBuf> {
-    let path = uri.strip_prefix("file://")?;
-    let path = path
-        .strip_prefix("localhost")
-        .filter(|rest| rest.starts_with('/'))
-        .unwrap_or(path);
-    if !path.starts_with('/')
-        || path.starts_with("//")
-        || path.contains(['?', '#'])
-        || path
-            .as_bytes()
-            .split(|byte| *byte == b'%')
-            .skip(1)
-            .any(|chunk| chunk.len() < 2 || !chunk[..2].iter().all(u8::is_ascii_hexdigit))
-    {
-        return None;
-    }
-    let bytes = percent_decode_str(path).collect::<Vec<_>>();
-    if bytes.contains(&0) || bytes.ends_with(b"/") {
-        return None;
-    }
-    let path = PathBuf::from(OsString::from_vec(bytes));
-    if path.components().any(|part| part == Component::ParentDir) {
-        return None;
-    }
-    Some(path)
-}
-
-fn file_uri(path: &Path) -> String {
-    format!(
-        "file://{}",
-        percent_encode(path.as_os_str().as_bytes(), ESCAPE)
-    )
 }
 
 fn same(a: &File, b: &File) -> io::Result<bool> {

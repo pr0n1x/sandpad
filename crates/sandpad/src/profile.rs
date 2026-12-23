@@ -399,6 +399,7 @@ mod tests {
         for (string, array) in [
             (r#""camera""#, r#"["camera"]"#),
             (r#""colorpick""#, r#"["colorpick"]"#),
+            (r#""dndwhost""#, r#"["dndwhost"]"#),
             (r#""x11""#, r#"["x11"]"#),
             (r#""camera, usb""#, r#"["camera", "usb"]"#),
         ] {

@@ -53,3 +53,12 @@
 - **Decision:** Use a sandbox-owned relay for local file URI lists, with effective grant matching and bounded buffering.
 - **Alternatives:** Changing application binaries misses other clients. Rewriting all selection data would alter clipboard behavior.
 - **Consequences:** Prove descriptor and extension handling, cancellation and move negotiation before general use.
+
+## D7 (2026-12-24) — Bound the relay and check the active mounts
+
+- **Status:** accepted
+- **Decided by:** agent (assumption, confirm at review)
+- **Question:** How should the relay handle aliases, extension descriptors and early reads?
+- **Decision:** Include the display and bind order in matching. Resolve candidates against the live init and host roots. Use a table of FD signatures, per-client object state and separate bounded transfer pipes. Require a copy-only source or an established dropped copy for a read-only item.
+- **Alternatives:** Lexical rewriting misses shadowed shares. Guessing descriptor positions from socket reads can mix unrelated pipes. Delivering read-only paths while a move remains possible can expose an invalid move.
+- **Consequences:** Unknown FD-bearing extensions need table entries. An eager client may lose a read-only offer. Cap transfers at 32 with 10 seconds, 1 MiB per list and 1,024 lines per transfer. A late failure can revoke completion but cannot retract data already delivered.

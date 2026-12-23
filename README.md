@@ -437,6 +437,8 @@ for `-p NAME` and `--save-profile NAME`.
     Neither grant enables restoration unless the app requests it.
     Profiles and joins use the strongest requested screencast grant,
     independently of the screenshot grant.
+  - `dndwhost` — translate [Wayland file drops](#wayland-file-drops)
+    between the host and a box or between two participating boxes.
   - `docker` — give all processes in the sandbox access to the
     [Docker API](#docker-access) through a socket proxy that maps bind
     sources. **Trusted apps only.** A rootful daemon can control the host.
@@ -589,6 +591,50 @@ for `-p NAME` and `--save-profile NAME`.
   box; layers a sandbox left mounted by dying without cleaning up are taken
   down on the way. Takes no app: `sandpad -b mybox --reset-system`.
 
+## Wayland file drops
+
+Use `-a dndwhost` to translate file paths during drags between native Wayland
+apps. For example, start a file manager with a shared directory in each box.
+
+```sh
+sandpad -b a -a dndwhost -w "$HOME/Shared" dolphin "$HOME/Shared" &
+sandpad -b b -a dndwhost -w "$HOME/Shared" dolphin "$HOME/Shared" &
+```
+
+The same grant works in a profile (`allow = ["dndwhost"]`) and in the
+launcher editor. Enable it in both boxes for cross-box translation. With
+the grant omitted, the app uses the host Wayland socket directly. Drags
+can already work that way when the same path refers to the same file.
+
+- A host app receives the backing path of a file dragged from a private box
+  home. Dragging that backing file back into its box gives the app its
+  usual home path. An unrelated host file with the same name stays hidden.
+- A file under `-w`, `-W` or `-r` must resolve to the same readable entry
+  and target on both sides. Aliases of a share use its real path. A private
+  directory in box B can receive a file from a share, but returning that
+  file to A requires making it reachable from A again.
+- One inaccessible item rejects the entire list. A move requires each item
+  and its parent to be writable in both views. A read-only share permits
+  copies. Sandpad never changes a move into a copy. A rejected transfer
+  delivers an empty pipe and withholds successful completion.
+- Sandpad checks paths at transfer time. The receiving app chooses and
+  checks the final destination and the apps perform the operation.
+  Wayland cannot report a file manager's private menu choice or prevent
+  a path changing after delivery. A client reading before the drop can
+  lose a read-only offer if a move is still possible.
+- Translation covers local file lists in `text/uri-list` and
+  `application/x-kde4-urilist` over Wayland pipes. Lists are limited to
+  1 MiB and 1,024 lines. Mixing file and non-file URLs is rejected.
+  Clipboard contents, X11 and XWayland transfers receive no translation.
+  Compositor extensions that pass file descriptors need support in the
+  [relay](./ARCHITECTURE.md#wayland-file-drops). An unsupported extension
+  can stall a client. No host session bus or extra file access is granted.
+
+To try the two-box setup in this checkout after `just build`, run
+`scripts/test-dnd.sh --dndwhost translated`. The script's comments show
+the access table. Use `scripts/test-dnd.sh direct` for the same layout
+with the ordinary Wayland socket.
+
 ## Docker access
 
 Running the system Docker CLI directly enables `-a docker` automatically.
@@ -713,6 +759,7 @@ and is killed when the sandbox ends. `-s` starts a separate one as before.
 What has to match is every option that decides what the app would see
 inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
 `-l`, `-x`, `-a`, `--root`, `--snap` (given, or turned on by a snap app).
+With `-a dndwhost` the display socket and bind order also have to match.
 With `-a docker` the selected daemon socket must also match. The command,
 `-c`, `-i`, `-d` and other environment settings don't count. What a sandbox
 has because of its app — an app outside every bind bound in by itself

@@ -22,10 +22,13 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/test-dnd.sh [NAME]
+Usage: scripts/test-dnd.sh [--dndwhost] [NAME]
 
 Open or reuse boxes A and B in ~/tmp/sandpad-dnd. Give a new NAME to
 start with fresh files in ~/tmp/sandpad-dnd-NAME. Reruns keep changes.
+Pass --dndwhost to translate native Wayland file drags in both boxes.
+Omit it to test the direct Wayland socket. Use a fresh name when switching
+modes while the other pair is open.
 Set SANDPAD to override this checkout's target/debug/sandpad.
 
 Try dragging Shared/from A.txt to Drop B. To return it, move it into
@@ -41,6 +44,11 @@ EOF
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
     usage
     exit 0
+fi
+grant=()
+if [[ $# -gt 0 && $1 == --dndwhost ]]; then
+    grant=(-a dndwhost)
+    shift
 fi
 if (( $# > 1 )) || [[ $# == 1 && ! $1 =~ ^[[:alnum:]][[:alnum:]_-]*$ ]]; then
     usage >&2
@@ -107,7 +115,7 @@ echo "Host files: $files"
 for side in A B; do
     access=-w
     if [[ $side == B ]]; then access=-r; fi
-    box=("$sandpad" -Z -z "dnd-test${1:+-$1}-$side" -b "$lab/box-$side"
+    box=("$sandpad" "${grant[@]}" -Z -z "dnd-test${1:+-$1}-$side" -b "$lab/box-$side"
         -w "$shared" -r "$shared/Read only inside shared" -r "$files/Read only"
         "$access" "$files/A writes B reads" -w "$files/Alias $side" -w "$files/Only $side")
 

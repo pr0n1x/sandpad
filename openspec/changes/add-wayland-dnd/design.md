@@ -14,13 +14,15 @@ imports and generic portal access (D1–D3).
 
 ## Approach
 
-### Lifecycle and protocol (D2, D6)
+### Lifecycle and protocol (D2, D6, D7)
 
 Include the effective grant in the sandbox shape. For a participating
 sandbox, have the owner provide a relay socket at the expected Wayland
 display path. Establish readiness before launching clients, handle joined
 runs on the same socket, and shut down workers and descriptors on exit.
-Keep the direct socket for ordinary runs.
+Keep the direct socket for ordinary runs. Match the display path and
+ordered binds on participating joins. Track FD-bearing protocols by their
+XML signatures and bound the relay to 256 clients and 32 transfers.
 
 Use protocol-aware relay state for each connection. Track object creation,
 destruction and reuse, offers, sources, drag versus selection, versions,
@@ -29,7 +31,7 @@ ownership and unrelated extension traffic. Interpose a bounded pipe only
 for file drag data. Test compositor extension compatibility before exposing
 the grant. Preserve clipboard transfers even when they use text/uri-list.
 
-### Path correspondence (D3, D6)
+### Path correspondence (D3, D6, D7)
 
 Translate outbound paths to host backing paths and inbound paths to the
 destination's view. Two participating relays compose through host paths.
@@ -40,7 +42,7 @@ mappings, malformed local URIs and escapes. Decode once, validate the entire
 list before releasing it, preserve order and re-encode paths. Keep unrelated
 non-file drags native.
 
-### Transfer outcome (D4–D6)
+### Transfer outcome (D4–D7)
 
 Track the selected action through negotiation. Withhold moves until the
 relay can validate each item's write access and parent permissions in
@@ -49,7 +51,9 @@ The receiving app owns the final directory check and performs the file
 operation. Propagate successful completion only after a valid transfer
 and destination success. On uncertainty, cancellation or failed validation,
 reject the transfer and withhold successful move completion. Never perform
-a source deletion in Sandpad.
+a source deletion in Sandpad. Check both live roots through pinned file
+descriptors. Bound each transfer to 10 seconds, 1 MiB and 1,024 lines.
+For a read-only selection require a copy-only source or a dropped copy.
 
 ## Risks / Trade-offs
 

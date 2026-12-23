@@ -397,13 +397,13 @@ mod tests {
     #[test]
     fn profile_launchers_keep_overrides_without_opening_the_profile() {
         let launch = Launch::parse(
-            "sandpad --profile missing --dns inherit -l auto -a=usb,camera,docker app -p %U",
+            "sandpad --profile missing --dns inherit -l auto -a=usb,camera,docker,dndwhost app -p %U",
         )
         .unwrap();
         let saved = launch.to_exec();
         assert_eq!(
             saved,
-            "sandpad -p missing --dns inherit -l auto -a=camera,usb,docker app -p %U"
+            "sandpad -p missing --dns inherit -l auto -a=camera,usb,docker,dndwhost app -p %U"
         );
         assert_eq!(Launch::parse(&saved).unwrap().to_exec(), saved);
         let (mode, _) = listen_mode(&launch.opts);

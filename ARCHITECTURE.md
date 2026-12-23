@@ -18,6 +18,7 @@ the options do; this file says how.
 - [Network (`-n`)](#network--n)
 - [The box and its system layers](#the-box-and-its-system-layers)
 - [Root on request (`-a root`)](#root-on-request--a-root)
+- [Wayland file drops](#wayland-file-drops)
 - [Docker socket (`-a docker`)](#docker-socket--a-docker)
 - [Devices (`-a usb`, `-a camera`)](#devices--a-usb--a-camera)
 - [Embedded helpers](#embedded-helpers)
@@ -79,6 +80,8 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/unroot.rs          the nested user namespace that gives the app its real uid back
   src/owned.rs           root's files a reader wants owned by root or you (ssh, --own), as your copies
   src/askroot.rs         -a root, host side: socket, bwrap arguments, the root runner
+  src/dnd/               -a dndwhost, Wayland relay, drag negotiation and path mapping
+  src/file_uri.rs        local file URIs for file drags and screenshots
   src/docker/            -a docker, Unix socket lifecycle, HTTP proxy and bind mapping
   src/uevent.rs          -a usb: relaying udev events into the sandbox
   src/timezone.rs        zoneinfo validation and private time zone files
@@ -222,7 +225,7 @@ bwrap
    └─ app
 ```
 
-**A plain run with helpers** (`-n`, `-a usb`, `-a root`, `-a docker`, layers, `-i`):
+**A plain run with helpers** (`-n`, `-a usb`, `-a root`, `-a docker`, `-a dndwhost`, layers, `-i`):
 
 ```
 sandpad                  waits for bwrap, forwards signals, cleans up
@@ -703,6 +706,48 @@ are binaries of their own: their `main` prints one line, the dialog then
 `deny`, and picks the status. The runner's forked child reports for itself
 on the shim's stderr and exits 125 when it cannot get into the sandbox,
 127 when the command cannot start.
+
+## Wayland file drops
+
+With `-a dndwhost`, the shape includes the grant, the Wayland socket path
+and the binds in command-line order. The owner creates a private listener
+in the host runtime directory, binds it at the display path and clears
+`WAYLAND_SOCKET` for the first and joined commands. While bwrap waits on
+the startup pipe, `dnd::Relay` pins the init process in procfs and connects
+to the compositor. The first client takes that connection. Each subsequent
+client gets a fresh connection. The compositor sees the relay as the peer.
+The owner's drop guard stops the event loop, closes sockets and pending
+pipes, joins the thread and removes the listener directory.
+
+The current-thread Tokio runtime handles up to 256 client connections.
+`wire` receives framed bytes and SCM_RIGHTS in separate ordered queues.
+`protocol` tracks registry bindings, constructor versions, object lifetimes,
+drag sources and offers per connection. `extensions` records descriptor
+counts and the constructors needed to identify them, including shared
+memory, keymaps, DMA-BUF, synchronization and primary selection.
+Other messages pass through unchanged. The wire format has no descriptor
+count field. A new FD-bearing protocol needs matching entries in the table.
+
+Only a URI list requested on an active drag gets a substitute pipe.
+Clipboard selections use their original descriptors. A separate task
+buffers each transfer, with 32 slots per sandbox, a 10-second deadline
+and a 1 MiB limit on each side. The worker validates up to 1,024 lines
+before writing anything. Filesystem walks run on blocking workers.
+The mapper translates between the private home and its backing tree,
+and uses canonical bind destinations for aliases. It checks both the
+directory entry and the followed target by device and inode. `openat2`
+with `IN_ROOT | NO_MAGICLINKS` walks the live init root and the host root
+separately. Access checks on pinned descriptors include the actual mount's
+read-only flag. Moves also need matching writable, searchable parents.
+Each participating box translates its own side through host paths.
+
+The relay tracks drop and action events separately from data requests.
+For read-only files it needs a copy-only source or a dropped copy action.
+Cancellation closes pending transfers. A failed transfer suppresses
+`wl_data_offer.finish` and turns a source's `dnd_finished` into `cancelled`.
+The relay never deletes files. It cannot revoke bytes already delivered,
+see a destination picked inside a client, or guarantee that a later path
+lookup names the same object.
 
 ## Docker socket (`-a docker`)
 

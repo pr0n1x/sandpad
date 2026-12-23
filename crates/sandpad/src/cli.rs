@@ -260,6 +260,7 @@ Known permissions:
   screenshot:noninteractive  also accept non-interactive requests
   screencast  share a screen or window through the desktop portal
   screencast:persistent  allow restoration across sandbox restarts
+  dndwhost  translate file drops between native Wayland apps
   docker   Docker API proxy with box bind paths. Trusted apps only,
            the daemon can control the host. Automatic for the
            system Docker CLI launched directly."
@@ -330,6 +331,7 @@ pub enum Permission {
     /// sudo/pkexec shims and the root service, asking the host
     Root,
     Docker,
+    Dndwhost,
     Colorpick,
     Screenshot,
     #[value(name = "screenshot:noninteractive")]
@@ -773,6 +775,10 @@ impl Cli {
         }
     }
 
+    pub fn dndwhost(&self) -> bool {
+        self.permits(Permission::Dndwhost)
+    }
+
     pub fn docker(&self) -> bool {
         self.permits(Permission::Docker)
     }
@@ -793,6 +799,7 @@ impl Cli {
             (self.usb(), "usb"),
             (self.askroot(), "root"),
             (self.docker(), "docker"),
+            (self.dndwhost(), "dndwhost"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

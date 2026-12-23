@@ -239,8 +239,8 @@ impl Provides {
     }
 }
 
-/// What to tell a `-z ID` run whose options aren't the running sandbox's:
-/// the options only one of the two has.
+/// Bind order can change which mount is visible even if both lists
+/// contain exactly the same arguments.
 fn mismatch(name: &str, running: &[String], ours: &[String]) -> String {
     let only = |a: &[String], b: &[String]| {
         let v: Vec<&str> = a
@@ -248,18 +248,24 @@ fn mismatch(name: &str, running: &[String], ours: &[String]) -> String {
             .filter(|o| !b.contains(o))
             .map(String::as_str)
             .collect();
-        if v.is_empty() {
-            "(nothing)".to_string()
-        } else {
-            v.join(", ")
-        }
+        (!v.is_empty()).then(|| v.join(", "))
+    };
+    let difference = match (only(running, ours), only(ours, running)) {
+        (None, None) => format!(
+            "option order or repetitions differ\n  running: {}\n  requested: {}",
+            running.join(", "),
+            ours.join(", ")
+        ),
+        (old, new) => format!(
+            "only the running one has: {}\n  only this run has: {}",
+            old.as_deref().unwrap_or("(nothing)"),
+            new.as_deref().unwrap_or("(nothing)")
+        ),
     };
     format!(
         "sandbox '{name}' is running with other options; not joining it\n  \
-         only the running one has: {}\n  only this run has: {}\n\
-         give the same options, stop that sandbox, or use another -z name",
-        only(running, ours),
-        only(ours, running)
+         {difference}\n\
+         give the same options, stop that sandbox, or use another -z name"
     )
 }
 
