@@ -3,7 +3,7 @@
 ## Why
 
 Sandpad's private session bus lets applications find existing instances but
-offers no host screen capture. Build on [add-desktop-argument](../add-desktop-argument/design.md)
+offers no host screen capture. Build on [add-desktop-argument](../2026-12-23-add-desktop-argument/design.md)
 to identify the requesting launcher without giving clients the host bus.
 
 ## What Changes
