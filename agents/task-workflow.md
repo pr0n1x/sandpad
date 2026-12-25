@@ -19,8 +19,8 @@ every state, and its branches and worktrees are named after it.
 | state | how it is recognised | meaning |
 |---|---|---|
 | backlog | the change has no `tasks.md` (`openspec list` shows `No tasks`) | captured, not yet specified — a title and the reason are enough; a design change's child also has its proposal and design |
-| in work | the change has a `tasks.md` | specified and being worked on |
-| archive | `openspec/changes/archive/YYYY-MM-DD-<change>/` | merged into `develop`, its requirements folded into `openspec/specs/` |
+| in work | the change has a `tasks.md` and is not both complete and merged | specified, with work or integration still pending |
+| archive | the change is complete and merged into `develop` | finished, even if spec synchronization and artifact relocation are pending |
 
 - Capturing an idea is `openspec new change <change> --description
   "<reason>"`, committed on `develop` like any other change — the
@@ -60,13 +60,17 @@ every state, and its branches and worktrees are named after it.
   `skip_specs: true` in its `.openspec.yaml`. Specs are written for what
   a change touches; nothing is back-filled for code that is not changing.
 - A follow-up or a fix is a new change; its proposal links the parent.
-- **Archiving is the task's final commit**: `/opsx:archive <change>`
-  (`openspec archive <change> --yes`) on `develop`, once the tasks are
-  done and the user has reviewed the work. A change still under
-  `openspec/changes/` is not finished, whatever the code says — and that
-  folder is the only marker of unfinished work; the commits carry none.
-  Changes are archived one at a time, which is where two changes that
-  touched the same requirement get reconciled.
+- **A completed change merged into `develop` is considered archived.**
+  Verify completion from its tasks and required checks, and integration
+  from Git history. A folder still under
+  `openspec/changes/` does not keep completed, merged work active.
+  Run `/opsx:archive <change>` (`openspec archive <change> --yes`) on
+  `develop` to fold its requirement deltas into
+  `openspec/specs/` and move its artifacts to
+  `openspec/changes/archive/YYYY-MM-DD-<change>/`. Handle changes one at a
+  time so overlapping requirements are reconciled. Direct commits on
+  `develop` still need explicit approval. Merging partial work does not
+  archive a change.
 
 ### The OpenSpec tooling
 
@@ -164,10 +168,10 @@ What a design change does not deliver:
   commit that changes the code. A design change has no code, so it
   leaves the README alone.
 
-**The archive is never a working document.** A design change is archived
-like any change — after the user's review, as its final commit, before
-its first child's phase opens — and only when every section of its
-design has a home above; the map in its `design.md` is what is checked.
+**The archive is never a working document.** A completed design change is
+considered archived when merged into `develop`, like any change.
+Finish its archive housekeeping before its first child's phase opens.
+Check the map in its `design.md` to verify every section has a home above.
 What stays behind in the archive is history: the reasoning in the log.
 Nothing a later change needs in order to be designed or built may have
 its only copy there. A question that reopens after archiving is a new
@@ -205,22 +209,37 @@ until that is resolved — or the orchestrator opens the task-level branch
 `task/<change>/main` and continues there. **Which branch it is created from
 is the user's call**: ask before creating it.
 
+**Completed-task cleanup.** Once a task is complete and its work has been
+merged into `develop`, remove its worktree and local task branch.
+Verify that all work has landed and preserve any uncommitted changes or
+needed local files before removal. Keep worktrees and branches for tasks
+still in progress, even when their current commits have already landed.
+
 ## Commits
 
-Whether a change is finished is read from OpenSpec — its folder is still
-under `openspec/changes/` — never from its commits. Partial work may land
-on `develop` as long as it breaks nothing: `just p`
-green, and what is incomplete is inert until a later commit completes it.
+Verify completion from tasks and required checks, and integration from Git
+history. A commit message or folder location alone does not establish
+completion. Partial work may land on `develop` with `just p` green and
+the incomplete part inert until a later commit completes it.
 There is no commit prefix for unfinished work and no later rewrite of
 history to remove one.
 
 **On a base branch** (`main`/`develop`):
 
-- **Every commit is explicitly approved by the user.** Never commit on your
-  own initiative — not after finishing a change, not "to checkpoint", not
-  because a task looks done. Stage and propose, then wait for the go-ahead.
-  The subject describes what the commit does; it says nothing about the
-  state of the change.
+- **A completed task from its own branch and worktree may land on `develop`
+  without another user approval, after squashing it into one commit.** Verify
+  completion against its specified task or subtask scope and required checks.
+  Rebase its unlanded work onto current `develop`, resolve conflicts, squash
+  that work into one meaningful commit, and run `just p` on the final result.
+  Fast-forward `develop` with `git merge --ff-only`, verify integration and
+  perform completed-task cleanup. Never rewrite landed history.
+  A completed subtask may land while its parent change remains in progress.
+  The unfinished parent stays open.
+- **Direct commits on `develop`, integration of unfinished work, and every
+  advance of `main` still require explicit user approval.** Stage
+  and propose, then wait for the go-ahead. The completed-task exception is
+  not permission for checkpoints or unrelated changes on a base branch.
+  Commit subjects describe what the change does.
 - History is linear. The orchestrator integrates a task branch by rebasing
   it onto the tip of the base branch (or of the task-level branch) and
   fast-forwarding (`git merge --ff-only`) — never a merge commit. Published

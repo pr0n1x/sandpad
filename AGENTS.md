@@ -36,6 +36,16 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   discover directly. A Claude Code entry in `.claude/skills/` is a relative
   symlink to the directory there. Edit the shared target to update every
   agent.
+- A skill is loaded by name with the agent's skill tool — in opencode, the
+  `skill` tool. The names are the directory names under `.agents/skills/`.
+- After installing any new project skill for any agent, inspect it for
+  compatibility and synchronize it whenever reusable. Keep one canonical
+  copy in `.agents/skills/` with a relative Claude symlink; a copy an
+  installer left in `.opencode/skills/` is moved there and gets no link
+  back, since opencode reads `.agents/skills/` itself.
+  Preview with `python3 scripts/sync-agent-skills.py`, then use `--apply` after
+  checking portability. Provider-specific skills stay separate; use
+  `--skip <skill>` and document why they cannot be shared.
 - OpenSpec artifacts are owned by `openspec update` and are the exception.
   The `openspec-*` skills are real, separate directories in
   `.opencode/skills/`, `.claude/skills/` and `.agents/skills/`; each tool
@@ -43,11 +53,11 @@ Linux only: bubblewrap, user namespaces, fuse-overlayfs.
   `/opsx:propose` in Claude Code). They are never edited by hand and never
   symlinked between agents.
 - A review of one agent's work by the other harness runs through the
-  `review-loop` skill: Claude Code and Codex take turns appending to the
+  `xreview-claudex` skill: Claude Code and Codex take turns appending to the
   change's review log, `review-log.md` beside its `decision-log.md`, which
   holds the findings and the answers and names whose move it is. Each turn
-  is a commit on a task branch, so the history reads work → review → fix →
-  review. The user starts it in Claude Code; like a decision log the
+  is a commit on a task branch. Squash the review into one commit before
+  integration. The user starts it in Claude Code. Like a decision log the
   review log is append-only and read by entry — `just reviews <change>`
   lists it, `just review <change> <id>...` prints the ones named.
 
@@ -61,6 +71,7 @@ not after a review points at it:
 |---|---|
 | `rust-code-style` | writing or reviewing any Rust in this workspace: layout, constants, comments, signatures, names |
 | `rust-errors` | defining an error type, adding a fallible function, wrapping, printing or ignoring an error, ending the process |
+| `rust-async-lifecycle` | spawning a task, writing a loop that waits, touching startup or shutdown, handling a signal |
 | `rust-testing` | adding or moving a test, or deciding what is worth one |
 
 ## Code & architecture
@@ -86,7 +97,7 @@ These hold for every line of Rust, with no skill loaded:
 - **Nothing outside `main` ends the process**, a forked child before its
   `exec` excepted.
 - **Every binary MUST die promptly on SIGINT/SIGTERM, whatever it is
-  doing** — needing SIGKILL is a BUG.
+  doing** — needing SIGKILL is a BUG (`rust-async-lifecycle`).
 - **`README.md` and `ARCHITECTURE.md` are source code.** A change to an
   option, its behaviour or its output updates the README in the same
   commit; a change to what happens inside updates ARCHITECTURE.md. The
@@ -126,16 +137,17 @@ Read the matching guide from `agents/` before working in its area:
 
 ## Git & commits
 
-- **Every commit on a base branch (`main`/`develop`) must be explicitly
-  approved by the user.** Never commit on your own initiative — not after
-  finishing a change, not "to checkpoint", not because a task looks done.
-  Stage and propose, then wait for the user to say so; on a task branch in
-  a worktree an agent commits freely. Whether a change is finished is read
-  from its folder under `openspec/changes/`, never from a commit message —
-  partial work may land on a base branch as long as nothing breaks.
-  History on a base branch is linear: rebase and fast-forward, never a
-  merge commit. The full rules are in
-  [agents/task-workflow.md](./agents/task-workflow.md).
+- **A completed task in its own branch and worktree may land on `develop`
+  without another approval.** Verify its scope and checks, rebase onto
+  current `develop`, squash the unlanded work into one commit, run `just p`
+  and fast-forward. Verify integration before removing the completed task's
+  worktree and local branch. A completed change merged into `develop` is
+  considered archived. A finished subtask leaves its unfinished parent open.
+- **Direct commits on `develop`, integration of unfinished work and every
+  advance of `main` require explicit user approval.** Stage and propose,
+  then wait for the user. Agents commit freely on task branches in their
+  worktrees. Keep history linear and never rewrite published history.
+  See [agents/task-workflow.md](./agents/task-workflow.md).
 - **Work lands on `develop`; nothing is committed on `main`.** `main` only
   moves by fast-forward onto a commit of `develop` the user has signed
   (`just main-ff`); commits on `develop` and on task branches are
@@ -145,7 +157,7 @@ Read the matching guide from `agents/` before working in its area:
 - **A release is made from `main` only**: the version tag, the crates.io
   publish and the GitHub release all name a commit `main` is on — never
   `develop`, never a task branch.
-- Don't auto-commit/push; ask first. Never force-push, never `--no-verify`.
+- Pushes require explicit approval. Never force-push or use `--no-verify`.
   Nothing is tagged, published to crates.io or released without the user.
 - Never add AI co-authoring (no `Co-Authored-By: Claude ...` trailers, no AI
   attribution anywhere in the message).

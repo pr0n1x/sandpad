@@ -31,7 +31,7 @@ pub enum BoxError {
   `#[from]`), and its message says what *this* layer was doing. It does
   not repeat the source's text: the chain prints both.
 - **A variant that carries a fact of its own — a path, a name, an
-  interface — is built in the open:**
+  interface — is built in the open** with `Err`, `map_err` or `ok_or`.
 
   ```rust
   let file = fs::File::open(&path).map_err(|source| BoxError::Open { path, source })?;
@@ -39,6 +39,8 @@ pub enum BoxError {
   return Err(JoinError::Mismatch { asked, running });
   ```
 
+  `ok_or` constructs the error even for `Some`. Use `ok_or_else` when
+  building it involves allocation or other significant work.
 - **A variant that only passes a lower error on takes it with `#[from]`**
   and a bare `?`. When such a variant comes to need a fact the conversion
   cannot supply — two call sites that must read differently, a path —
@@ -55,7 +57,7 @@ pub enum BoxError {
 - **Never `use eyre::Result`.** The plain `Result` in any scope is
   `std::result::Result`; an eyre result is spelled `eyre::Result<T>`.
 - Where `main` adds text of its own it uses `wrap_err` or
-  `wrap_err_with`.
+  `wrap_err_with` to preserve the source chain.
 - **Nothing outside `main` ends the process**, and `main` does it by
   returning an `ExitCode`. `std::process::exit` is refused by clippy
   (`clippy.toml`) everywhere.
@@ -84,6 +86,9 @@ if let Err(error) = registry.register(pid, &has, &shape) {
     warn(format!("cannot record the sandbox, so later runs will not join it: {error}"));
 }
 ```
+
+Handle channel sends, task joins and flushes during shutdown too. When
+a closed channel signals shutdown, make that control flow explicit.
 
 A result dropped by another spelling — `.ok();`, an `is_ok()` nobody
 reads, `unwrap_or_default()` on a read that may fail — is the same

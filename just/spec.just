@@ -109,7 +109,7 @@ decision change +ids:
         }
     ' "$log"
 
-# Each entry of a change's review log (the `review-loop` skill) as its
+# Each entry of a change's review log (the `xreview-claudex` skill) as its
 # heading and its first field — the Status of a finding, the Kind of any
 # other entry — with a blank line between entries. The last entry's Next
 # line, printed at the end, names whose move it is.

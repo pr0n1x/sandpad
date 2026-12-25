@@ -1,9 +1,9 @@
 ---
-name: review-loop
+name: xreview-claudex
 description: Review of one agent's work by the other harness (Claude Code and Codex), run as an autonomous loop of review, fix and re-review through one committed, append-only review log, every turn its own commit. Use when the user asks for a Codex review of Claude's work or a Claude review of Codex's work, asks to continue or re-check such a review, or when a queued message or a change's `review-log.md` says it is your turn.
 ---
 
-# Review loop
+# xreview-claudex
 
 Two agents in two harnesses take turns on one log. The log is the whole
 state of the review: who moves next, what was found, what was answered.
@@ -124,7 +124,8 @@ without asking, and both work in the one worktree that has it checked out:
   `task/<change>/review`, in its own worktree (`just task-worktree <change>
   review`), started from the tip that holds the work. Nothing the loop
   writes lands on the base branch; integrating the fix branch afterwards
-  is the user's call.
+  follows the task-workflow approval rules and lands squashed (see
+  "Landing on a base branch").
 
 The work under review is committed before the loop starts. Uncommitted
 work on a base branch is the user's commit to make: ask.
@@ -189,7 +190,7 @@ After the turn's commit, with the working tree clean:
 
 ```bash
 codex queue --thread "<Codex-Thread>" --resume \
-  --message "review-loop: your turn on <change>. Load the review-loop skill and work in <absolute path of the worktree>"
+  --message "xreview-claudex: your turn on <change>. Load the xreview-claudex skill and work in <absolute path of the worktree>"
 ```
 
 Wait in the background (the Monitor tool, or a background command) until
@@ -211,6 +212,38 @@ it got, by entry id, and the branch that holds the commits.
 **In Codex.** End the turn with one line quoting the `Next` you wrote.
 Claude is watching the log; nothing is sent.
 
+## Landing on a base branch
+
+The loop's commits — the start, every review, every fix, every answer —
+are its working record, and **they are squashed into one commit before
+they land on a base branch**. A base branch gets one commit per review;
+the turn-by-turn history stays in the review log that commit holds.
+
+Landing follows [task-workflow](../../../agents/task-workflow.md): a clean,
+completed task or review-fix branch may land squashed on `develop` without
+another approval. Unfinished work and every advance of `main` still require
+approval. Releases follow Sandpad's signed `just main-ff` workflow.
+Once the last `Next` is `nobody (clean)`, the task's required checks pass, and
+landing is authorized under those rules:
+
+1. In the clean worktree, rebase the unlanded work onto current `develop`.
+   Recheck any conflict resolutions before closing the review. Squash
+   the review commits into one, starting with the `start` entry's commit.
+   Preserve preceding task work when the review ran on its branch.
+2. The subject says whose review it was and what came of it —
+   `Review <change> with Codex: three findings fixed`, `… : no
+   findings` — and the body says in a sentence each what was fixed.
+3. Check that the squash preserved the reviewed, rebased tree and run
+   `just p` on the final result.
+4. Fast-forward `develop` to it (`git merge --ff-only`). Reviews
+   that stacked on one another land in the order they ran, each squashed
+   on the one before.
+
+A `Commit` field in the log names a commit of the loop's branch, which the
+squash drops from the base branch's history; what the fix did is in the
+entry's own text. A review that ends with `Next: user: …` is not landed
+until the question is settled and the loop closed.
+
 ## Limits
 
 - The loop runs until no finding is open or the user's decision is
@@ -221,4 +254,5 @@ Claude is watching the log; nothing is sent.
   reason or the finding goes to the user; nobody argues a second time.
 - Neither agent widens the scope: the reviewer reviews `Scope`, the author
   fixes findings.
-- Nothing is pushed, and nothing is committed on a base branch.
+- Nothing is pushed, and nothing is committed on a base branch. What
+  lands there afterwards is the one squashed commit.

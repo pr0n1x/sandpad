@@ -8,8 +8,9 @@ description: Where tests live in this workspace and what they must and must not 
 ## Where a test lives
 
 - **With the code it tests.** A unit test sits in a `#[cfg(test)] mod
-  tests` beside the function; a test of what a user observes sits in
-  `crates/sandpad/tests/sandpad.rs` and runs the built binary.
+  tests` beside the function. Test a crate's public behaviour in its own
+  `tests/` directory, even when another crate has useful fixtures.
+  `crates/sandpad/tests/sandpad.rs` runs the built launcher.
 - **Behaviour a user observes is tested from outside**: run `sandpad` with
   real options, assert on its exit status, its stdout and stderr, and what
   it left in the box. Each scenario of a requirement in `openspec/specs/`
@@ -52,7 +53,19 @@ These hold for a test you write or change:
 - **Never sleep to synchronise.** Wait for the event — a line of output,
   a file appearing, a process exiting — in a loop with a deadline.
 
+## Async tests
+
+- Bound receives, connects and joins with `tokio::time::timeout` and a
+  named duration. Stop the workers the test starts and check their results.
+- For timer logic, use paused time and `tokio::time::advance` when Tokio's
+  `test-util` feature is enabled.
+- Bind TCP listeners to `127.0.0.1:0` and read back the assigned address.
+
 ## In a test
+
+Document non-trivial helpers, including private ones, with a short `///`
+description of the scenario, evidence returned and any waiting or cleanup
+guarantees (`rust-code-style`).
 
 `unwrap`, and `expect` with a message that says what was expected, are
 the normal way to fail. **`let _ =` is not written in tests either**: a
