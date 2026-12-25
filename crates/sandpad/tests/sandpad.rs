@@ -2915,6 +2915,15 @@ fn wayland_file_drops_through_a_private_compositor() {
 
 #[test]
 fn mediactl_publishes_only_playback_controls_on_a_mock_bus() {
+    media_scenario("media", false);
+}
+
+#[test]
+fn mediactl_identifies_each_launch_on_a_mock_bus() {
+    media_scenario("media-id", true);
+}
+
+fn media_scenario(name: &str, desktop: bool) {
     require!(bwrap_works(), "bubblewrap unavailable");
     require!(
         have("dbus-daemon")
@@ -2924,11 +2933,24 @@ fn mediactl_publishes_only_playback_controls_on_a_mock_bus() {
                 .is_ok_and(|status| status.success()),
         "D-Bus test programs unavailable"
     );
-    let s = Scratch::new("media");
+    let s = Scratch::new(name);
+    if desktop {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+            return;
+        };
+        let manager = Path::new(&runtime).join("systemd/private");
+        require!(
+            manager.exists() && have("systemd-run"),
+            "systemd user manager unavailable"
+        );
+        fs::create_dir(s.dir.join("run/systemd")).unwrap();
+        std::os::unix::fs::symlink(manager, s.dir.join("run/systemd/private")).unwrap();
+    }
     let mut test = Command::new("/usr/bin/python3")
         .args(["-c", include_str!("media_host.py"), SANDPAD])
         .arg(&s.dir)
         .arg(include_str!("media_player.py"))
+        .arg(if desktop { "desktop" } else { "controls" })
         .arg(GONE_TIMEOUT.as_secs().to_string())
         .spawn()
         .unwrap();

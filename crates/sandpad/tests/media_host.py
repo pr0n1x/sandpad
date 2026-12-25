@@ -7,13 +7,14 @@ import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import dbus
 import dbus.mainloop.glib
 from gi.repository import GLib
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-launcher, directory, client, limit = sys.argv[1:]
+launcher, directory, client, scenario, limit = sys.argv[1:]
 timeout = int(limit)
 # Shutdown must interrupt a five-second player call.
 shutdown_timeout = 2
@@ -55,8 +56,9 @@ def host():
     return daemon, bus
 
 
-def start(*options):
-    child = subprocess.Popen([launcher, '-b', str(root / 'box'), *options,
+def start(*options, box=root / 'box'):
+    location = ['-b', str(box)] if box is not None else []
+    child = subprocess.Popen([launcher, *location, *options,
                               '/usr/bin/python3', '-u', '-c', client], env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     cleanup.callback(stop, child)
@@ -102,12 +104,75 @@ def denied(*args):
     raise AssertionError(args)
 
 
+def check_identity(name, expected, *, desktop=None):
+    interface = 'org.mpris.MediaPlayer2'
+    fields = call(name, props, 'GetAll', 's', (interface,))
+    assert fields['Identity'] == expected, fields
+    assert call(name, props, 'Get', 'ss', (interface, 'Identity')) == fields['Identity']
+    xml = ET.fromstring(call(name, 'org.freedesktop.DBus.Introspectable', 'Introspect'))
+    entry = xml.find(f"interface[@name='{interface}']/property[@name='DesktopEntry']")
+    if desktop:
+        assert entry is not None
+        assert fields['DesktopEntry'] == desktop, fields
+        assert call(name, props, 'Get', 'ss', (interface, 'DesktopEntry')) == desktop
+    else:
+        assert entry is None and 'DesktopEntry' not in fields
+        denied(name, props, 'Get', 'ss', (interface, 'DesktopEntry'))
+    assert not call(name, props, 'Get', 'ss', (player, 'Metadata'))
+
+
 (root / 'host.conf').write_text(f"""<busconfig>
   <type>session</type><auth>EXTERNAL</auth><apparmor mode="disabled"/>
   <listen>{address}</listen>
   <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/>
   <allow own="*"/></policy>
 </busconfig>""")
+if scenario == 'desktop':
+    with ExitStack() as cleanup:
+        daemon, bus = host()
+        first = start(*grant)
+        send(first, 'register')
+        one, = wait(names)
+        joined = start(*grant, '--desktop', 'file:///apps/firefox%2Drunet.desktop')
+        send(joined, 'handoff')
+        check_identity(one, 'Sandpad (box)')
+        send(first, 'release')
+        wait(lambda: not names())
+        send(joined, 'register')
+        two, = wait(names)
+        check_identity(two, 'firefox-runet', desktop='firefox-runet')
+
+        separate = start(*grant, '-Z', '-z', 'media', '--desktop', 'firefox-runet.desktop')
+        send(separate, 'register')
+        three, = wait(lambda: names() - {two})
+        check_identity(three, 'firefox-runet', desktop='firefox-runet')
+        call(two, player, 'Pause')
+        assert read(joined) == 'pause'
+        wait(lambda: status(two) == 'Paused')
+        assert status(three) == 'Playing'
+
+        bus.close()
+        stop(daemon)
+        daemon, bus = host()
+        wait(lambda: len(names()) == 2)
+        for name in names():
+            check_identity(name, 'firefox-runet', desktop='firefox-runet')
+        playing, = [name for name in names() if status(name) == 'Playing']
+        call(playing, player, 'Pause')
+        assert read(separate) == 'pause'
+        stop(separate)
+        wait(lambda: len(names()) == 1)
+        send(joined, 'release')
+        wait(lambda: not names())
+        send(first, 'register')
+        new, = wait(names)
+        check_identity(new, 'Sandpad (box)')
+        stop(joined)
+        stop(first)
+        wait(lambda: not names())
+        wait(lambda: not list((root / 'run').glob('sandpad-bus-*')))
+    sys.exit(0)
+
 with ExitStack() as cleanup:
     daemon, bus = host()
     private = start()
@@ -118,7 +183,7 @@ with ExitStack() as cleanup:
     assert status(one) == 'Playing'
     state = call(one, props, 'GetAll', 's', (player,))
     assert not state['Metadata'] and not state['CanSeek'] and state['CanPause']
-    assert call(one, props, 'Get', 'ss', ('org.mpris.MediaPlayer2', 'Identity')) == 'Sandpad'
+    check_identity(one, 'Sandpad (box)')
     denied(one, player, 'OpenUri', 's', ('file:///secret',))
     denied(one, player, 'PlayPause', 's', ('extra',))
     denied(one, 'org.mpris.MediaPlayer2', 'Quit')
@@ -139,6 +204,7 @@ with ExitStack() as cleanup:
     second = start(*grant, *named)
     send(second, 'register')
     two, = wait(lambda: names() - {one})
+    check_identity(two, 'Sandpad (media)')
     send(second, 'invalidate')
     wait(lambda: status(two) == 'Paused')
     assert status(one) == 'Playing'
@@ -162,6 +228,7 @@ with ExitStack() as cleanup:
     send(second, 'release')
     daemon, bus = host()
     current, = wait(names)
+    check_identity(current, 'Sandpad (box)')
     assert status(current) == 'Paused'
     call(current, player, 'Play')
     assert read(replacement) == 'play'
@@ -172,6 +239,14 @@ with ExitStack() as cleanup:
     stop(private)
     stop(second)
     wait(lambda: not list((root / 'run').glob('sandpad-bus-*')))
+
+    for box, expected in [(None, 'Sandpad'), ('runet', 'Sandpad (runet)')]:
+        child = start(*grant, box=box)
+        send(child, 'register')
+        name, = wait(names)
+        check_identity(name, expected)
+        stop(child)
+        wait(lambda: not names())
 
     crowded = start(*grant)
     send(crowded, 'register')

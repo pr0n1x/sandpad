@@ -119,7 +119,8 @@ pub fn run() -> Result<ExitCode, RunError> {
         profiles.save(&name, &opts)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if opts.portal() && !opts.cmd.is_empty() {
+    let identify = opts.portal() || (opts.mediactl() && opts.desktop.is_some());
+    if identify && !opts.cmd.is_empty() {
         portal::enter().map_err(portal::Error::from)?;
     }
     let bound = opts.binds()?;
@@ -259,7 +260,7 @@ pub fn run() -> Result<ExitCode, RunError> {
 
     let identity = invoked
         .as_deref()
-        .filter(|_| opts.portal())
+        .filter(|_| identify)
         .map(|path| portal::Application::from_launch(&opts, path))
         .transpose()
         .map_err(portal::Error::from)?;

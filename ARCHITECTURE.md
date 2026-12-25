@@ -381,6 +381,28 @@ for each enabled service and reports readiness before the app starts.
 The owner stops the worker and reaps the bus on exit. Losing the local
 endpoint stops the sandbox.
 
+### Launch attribution
+
+The worker shares a per-zygote launch table between media controls and
+capture. It listens for joins even when the initial command has no desktop
+ID. A desktop entry supplies the application ID. For capture without an
+entry the key is the absolute invocation path with symlinks intact.
+A client is identified using the private bus's `ProcessFD` and the unified
+cgroup of that process. The host checks the descriptor on both sides of
+the procfs lookup to detect exit and PID reuse. Missing credentials and
+unregistered scopes fail the lookup.
+
+For capture or for `mediactl` with `--desktop`, the launcher re-execs
+in a fresh `systemd-run --user --scope` before taking locks. It checks
+the unit in procfs. The owner records the initial identified launch.
+Each identified join, including the first command with `-Z`, registers
+over an abstract Unix socket in the host network namespace before
+entering the sandbox. The joining process checks the owner's UID and
+PID. The owner checks the UID and looks up the
+scope through the kernel's peer process descriptor. Later registrations
+prune vanished scopes. The scope and application ID stay out of the
+zygote key. The grant is part of the key.
+
 ### Media controls (`-a mediactl`)
 
 `portal/media.rs` watches private MPRIS ownership and property changes
@@ -391,33 +413,21 @@ A replacement starts with a fresh connection and a distinct MPRIS name
 derived from the host bus's unique connection name.
 
 `portal/media/player.rs` serves the MPRIS root and Player interfaces
-on the host. It supplies a generic identity and empty metadata. Only
-validated playback status and the control, play and pause flags come
-from the private player. A notification triggers a fresh property read.
+on the host. Each registration looks up its private owner once and keeps
+the verified desktop ID across host reconnects. The ID supplies both
+`Identity` and `DesktopEntry`. A missing ID or failed lookup omits
+`DesktopEntry` and uses the sandbox owner's label for `Identity`.
+The worker takes the last component of the effective zygote name or
+explicit box argument, in that order. It uses `Sandpad` alone if neither
+supplies a usable name. The bridge always supplies empty metadata.
+Only validated playback status and the control, play and pause flags
+come from the private player. A notification triggers a fresh property read.
 The worker publishes changes and serializes argument-free Play, Pause
 and PlayPause calls to that owner. Calls have a five-second deadline.
 After a host disconnect the worker retries with backoff and refreshes
 state before publishing again. Playback commands are never replayed.
 
 ### Private desktop portal
-
-The `portal` library associates a systemd user scope with each invocation
-in a per-zygote table. A desktop entry supplies the application ID. In
-its absence the key is the absolute invocation path with symlinks intact.
-A client is identified using the private bus's `ProcessFD` and the unified
-cgroup of that process. The host checks the descriptor on both sides of
-the procfs lookup to detect exit and PID reuse. Missing credentials and
-unregistered scopes fail the lookup.
-
-With a desktop capture grant the launcher re-execs in a fresh
-`systemd-run --user --scope` before taking locks. It checks the unit in
-procfs. The owner records the initial launch. Each join, including the
-first command with `-Z`, registers over an abstract Unix socket in the
-host network namespace before entering the sandbox. The joining process
-checks the owner's UID and PID. The owner checks the UID and looks up the
-scope through the kernel's peer process descriptor. Later registrations
-prune vanished scopes. The scope and application ID stay out of the
-zygote key. The grant is part of the key.
 
 For capture, the worker reserves `org.freedesktop.portal.Desktop`
 exclusively on the managed bus and verifies the owner and process

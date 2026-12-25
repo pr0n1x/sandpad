@@ -1,7 +1,9 @@
 //! Joined launchers register before setns. Abstract sockets are confined
 //! to the host network namespace and cannot leak through a file bind.
 
-use super::{Application, Error, Launches, SETUP_TIMEOUT};
+use super::{bounded, Application, Error, Launches, SETUP_TIMEOUT};
+use crate::cli::valid_desktop_id;
+use crate::util::warn;
 use rustix::net::sockopt::socket_peercred;
 use rustix::process::getuid;
 use std::ffi::OsString;
@@ -12,6 +14,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::RwLock;
 
 /// One tag byte precedes a desktop ID or a Linux executable path.
 const MAX_RECORD: u64 = libc::PATH_MAX as u64 + 1;
@@ -53,9 +56,21 @@ pub(crate) fn register(owner: i32, app: &Application) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) async fn receive(
+pub(super) async fn serve(
+    listener: tokio::net::UnixListener,
+    launches: &RwLock<Launches>,
+) -> Result<(), Error> {
+    loop {
+        let (stream, _address) = listener.accept().await?;
+        if let Err(error) = bounded(receive(stream, launches)).await {
+            warn(format!("desktop bridge join: {error}"));
+        }
+    }
+}
+
+async fn receive(
     mut stream: tokio::net::UnixStream,
-    launches: &mut Launches,
+    launches: &RwLock<Launches>,
 ) -> Result<(), Error> {
     let peer = socket_peercred(&stream).map_err(io::Error::from)?;
     if peer.uid != getuid() {
@@ -72,13 +87,19 @@ pub(super) async fn receive(
     }
     let kind = record.remove(0);
     let app = match kind {
-        DESKTOP => Application::Desktop(String::from_utf8(record).map_err(|_| Error::Peer)?),
+        DESKTOP => {
+            let id = String::from_utf8(record).map_err(|_| Error::Peer)?;
+            if !valid_desktop_id(&id) {
+                return Err(Error::Peer);
+            }
+            Application::Desktop(id)
+        }
         PATH if record.starts_with(b"/") => {
             Application::Invocation(OsString::from_vec(record).into())
         }
         _ => return Err(Error::Peer),
     };
-    launches.record(process.as_fd(), app)?;
+    launches.write().await.record(process.as_fd(), app)?;
     stream.write_all(&[kind]).await?;
     Ok(())
 }

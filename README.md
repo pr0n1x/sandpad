@@ -156,20 +156,23 @@ for `-p NAME` and `--save-profile NAME`.
   desktop entry. In a desktop entry, use `%k` as a separate argument.
 
   ```ini
-  Exec=sandpad --desktop %k -p runet firefox %U
+  Exec=sandpad --desktop %k -p browser firefox %U
   ```
 
   The desktop expands `%k` to the entry's path or URI. In a shell or a
   profile, supply a path or local `file:` URI directly. For example,
-  `org.mozilla.firefox.sandpad.runet.desktop` gives the application ID
-  `org.mozilla.firefox.sandpad.runet`. The ID accepts ASCII letters, digits,
+  `org.mozilla.firefox.sandpad.browser.desktop` gives the application ID
+  `org.mozilla.firefox.sandpad.browser`. The ID accepts ASCII letters, digits,
   `_`, `+`, `-` and `.` and cannot begin with `-` or `.`.
   The editor previews the ID and uses the draft's target path when testing `%k`.
+  Sandpad uses the ID with `screencast`, `screenshot`, `colorpick` and
+  `mediactl`. The option grants no access to the file or the host session
+  bus and has no effect on which sandbox the command joins.
+
   With a capture grant, Sandpad registers the ID on the host portal
-  connection before the first capture request. The desktop entry must be installed
-  where the host portal can find it. A failed registration rejects that
-  request. The file stays outside the box unless shared separately.
-  The ID has no effect on which sandbox the command joins.
+  connection before the first capture request. The desktop entry must be
+  installed where the host portal can find it. A failed registration
+  rejects that request.
 
 - `-i`, `--interactive` — drop `--new-session` so an interactive shell inside
   the sandbox gets job control (like `docker run -i`). Only safe when the
@@ -380,20 +383,37 @@ for `-p NAME` and `--save-profile NAME`.
   - `x11` — same as `-x`.
   - `mediactl` — let desktop media keys and widgets play, pause and
     toggle playback in apps that support MPRIS. The desktop chooses
-    which player receives a media key. Each player appears as **Sandpad**.
-    Host clients can see playback status and control availability.
-    Track titles, URLs and artwork stay private. The bridge does not
-    forward volume, seeking, track changes or requests to open a URI.
+    which player receives a media key. Host clients can see playback
+    status and control availability. Track titles, URLs and artwork stay
+    private. The bridge does not forward volume, seeking, track changes
+    or requests to open a URI.
+
+    The player's MPRIS `Identity` and `DesktopEntry` use the desktop ID
+    of the launch that started it. For example, `--desktop %k` in
+    `firefox-sandboxed.desktop` sets both to `firefox-sandboxed`. Opening
+    another window in a running player keeps its original identity.
+
+    Without a verified desktop ID, Sandpad omits `DesktopEntry` and
+    labels the player by sandbox name (`-z`) or, failing that, box name
+    (`-b`). For example, `-b browser` shows **Sandpad (browser)**. Only
+    the final directory name is visible for a box path. With neither
+    option the player appears as **Sandpad**.
 
     For example, to keep camera access and add media keys for Firefox,
     use the following command.
 
     ```sh
-    sandpad -b runet -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox
+    sandpad -b browser -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox
     ```
 
-    In an existing launcher, add `mediactl` to the grants on each
-    desktop action and keep the other options. Close that sandbox's
+    To identify the player in a desktop launcher, include `--desktop %k`
+    and the grant in the main entry and each desktop action. For example,
+
+    ```ini
+    Exec=sandpad --desktop %k -b browser -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox %u
+    ```
+
+    Keep the launcher's other options. Close that sandbox's
     Firefox before relaunching it. The grant applies to the whole
     sandbox, including joined apps. Any of them can register a player
     and influence desktop selection. Up to 16 players per sandbox can
@@ -660,8 +680,8 @@ with the ordinary Wayland socket.
 ## Docker access
 
 Running the system Docker CLI directly enables `-a docker` automatically.
-For example, `sandpad -b runet docker ps` and
-`sandpad -b runet -a docker /usr/bin/docker ps` use the same sandbox settings.
+For example, `sandpad -b dev docker ps` and
+`sandpad -b dev -a docker /usr/bin/docker ps` use the same sandbox settings.
 Sandpad checks the executable path after `PATH` lookup (`/usr/bin/docker`,
 `/bin/docker` or `/usr/local/bin/docker`). Give `-a docker` explicitly to
 other installations, shells, scripts and programs that call Docker.
@@ -674,14 +694,14 @@ Containers run under the host daemon's networking and can outlive the box.
 Sandpad's `-n` and VPN settings apply to the client inside the box.
 
 ```sh
-sandpad -b runet -a docker sh -c '
+sandpad -b dev -a docker sh -c '
   mkdir -p "$HOME/project"
   docker run --rm -v "$HOME/project:/work" alpine ls /work
 '
 ```
 
-For `HOME=/home/maximum` the daemon gets
-`/home/maximum/sandpad/runet/home/maximum/project` as the source.
+For `HOME=/home/user` the daemon gets
+`/home/user/sandpad/dev/home/user/project` as the source.
 The target stays `/work`. This works for Docker clients, SDKs and direct
 HTTP requests to the proxy at `/run/docker.sock` or `/var/run/docker.sock`.
 
@@ -822,11 +842,12 @@ with `-r`.
 - `bubblewrap` (`apt install bubblewrap`)
 - `-a mediactl` needs `dbus-daemon` and a desktop controller that
   supports MPRIS. It works independently of desktop capture grants.
-- Desktop capture grants need a systemd user manager, `systemd-run` with
-  `--expand-environment=no`, unified cgroups, a kernel providing
-  `SO_PEERPIDFD` for joins, and `dbus-daemon` with `ProcessFD` support.
-  The desktop portal must support the requested method. Explicit
-  `--desktop` IDs also need the portal Registry interface. Screenshot
+- Using `--desktop` with `-a mediactl` or using a desktop capture grant
+  needs a systemd user manager, `systemd-run` with `--expand-environment=no`
+  and unified cgroups. Joins with launch registration need `SO_PEERPIDFD`.
+  Identifying players and capture clients needs `dbus-daemon` with `ProcessFD` support.
+- For capture, the desktop portal must support the requested method. Explicit
+  `--desktop` IDs for capture also need the portal Registry interface. Screenshot
   copies need a filesystem supporting `O_TMPFILE` and hard links.
   Screen sharing needs a ScreenCast portal backend and PipeWire.
 - `passt` (`apt install passt`) — only for `-n`/`--net`. No AppArmor setup

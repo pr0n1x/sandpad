@@ -3,43 +3,64 @@
 
 use super::State;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use zbus::fdo;
 use zbus::message::Header;
 use zbus::zvariant::{OwnedValue, Signature};
 
-pub(super) struct Root;
+pub(super) struct Sandbox(pub Arc<str>);
 
-#[zbus::interface(name = "org.mpris.MediaPlayer2", spawn = false)]
-impl Root {
+pub(super) struct Desktop(pub String);
+
+// zbus generates static introspection XML. Only an attributed player
+// advertises the optional DesktopEntry property.
+macro_rules! root {
+    ($root:ident $(, $property:item)?) => {
+        #[zbus::interface(name = "org.mpris.MediaPlayer2", spawn = false)]
+        impl $root {
+            #[zbus(property)]
+            fn identity(&self) -> &str {
+                &self.0
+            }
+
+            $($property)?
+
+            #[zbus(property)]
+            fn can_quit(&self) -> bool {
+                false
+            }
+
+            #[zbus(property)]
+            fn can_raise(&self) -> bool {
+                false
+            }
+
+            #[zbus(property)]
+            fn has_track_list(&self) -> bool {
+                false
+            }
+
+            #[zbus(property, name = "SupportedUriSchemes")]
+            fn supported_uri_schemes(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            #[zbus(property)]
+            fn supported_mime_types(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+    };
+}
+
+root!(Sandbox);
+
+root! {
+    Desktop,
     #[zbus(property)]
-    fn identity(&self) -> &str {
-        "Sandpad"
-    }
-
-    #[zbus(property)]
-    fn can_quit(&self) -> bool {
-        false
-    }
-
-    #[zbus(property)]
-    fn can_raise(&self) -> bool {
-        false
-    }
-
-    #[zbus(property)]
-    fn has_track_list(&self) -> bool {
-        false
-    }
-
-    #[zbus(property, name = "SupportedUriSchemes")]
-    fn supported_uri_schemes(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    #[zbus(property)]
-    fn supported_mime_types(&self) -> Vec<String> {
-        Vec::new()
+    fn desktop_entry(&self) -> &str {
+        &self.0
     }
 }
 

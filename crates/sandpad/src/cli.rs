@@ -67,7 +67,8 @@ pub struct Cli {
         long,
         value_name = "FILE",
         long_help = "Derive the application ID from a local .desktop path or file URI.
-Use --desktop %k in the launcher's Exec line. This grants no
+Use --desktop %k in the launcher's Exec line. The ID is used by
+screencast, screenshot, colorpick and mediactl. This grants no
 access to the file or the host session bus."
     )]
     pub desktop: Option<String>,

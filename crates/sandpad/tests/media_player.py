@@ -23,6 +23,9 @@ class Player(dbus.service.Object):
     @dbus.service.method(props, in_signature='s', out_signature='a{sv}',
                          async_callbacks=('reply', 'fail'))
     def GetAll(self, interface, reply, fail):
+        if interface == 'org.mpris.MediaPlayer2':
+            reply({'Identity': 'spoofed', 'DesktopEntry': 'private'})
+            return
         assert interface == player
         if self.slow:
             print('waiting')
@@ -64,6 +67,9 @@ def command(stream, condition):
     action = stream.readline().strip()
     if action == 'register':
         assert bus.request_name(name) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+    elif action == 'handoff':
+        assert bus.name_has_owner(name)
+        assert bus.request_name(name, dbus.bus.NAME_FLAG_DO_NOT_QUEUE) == dbus.bus.REQUEST_NAME_REPLY_EXISTS
     elif action == 'release':
         assert bus.release_name(name) == dbus.bus.RELEASE_NAME_REPLY_RELEASED
     elif action == 'fill':

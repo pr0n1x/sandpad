@@ -1,3 +1,11 @@
+sandpad (0.7.2-1~ppa1~resolute1) resolute; urgency=medium
+
+  * Add -a mediactl for desktop play and pause controls over MPRIS.
+  * Identify media players by desktop entry, sandbox name or box name.
+  * Keep track metadata private and let the desktop select the active player.
+
+ -- Maxim Makarov <maxim.pronix@gmail.com>  Sat, 26 Dec 2026 00:50:25 +0700
+
 sandpad (0.7.1-1~ppa1~resolute1) resolute; urgency=medium
 
   * Add -a dndwhost for native Wayland file drops between boxes and the host.

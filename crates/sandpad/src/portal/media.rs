@@ -2,13 +2,15 @@
 
 mod player;
 
-use super::{bounded, host::peer_reply, request, Error, SETUP_TIMEOUT};
+use super::{bounded, host::peer_reply, request, Application, Error, Launches, SETUP_TIMEOUT};
+use crate::cli::Cli;
 use crate::util::warn;
 use futures_lite::StreamExt;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, RwLock};
 use tokio::task::JoinHandle;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::message::Type;
@@ -31,7 +33,24 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 /// Keep an offline desktop or broken player from generating busy work.
 const MAX_RETRY: Duration = Duration::from_secs(10);
 
+/// Keep the sandbox visible in the widget even for unnamed launches.
+const SANDBOX: &str = "Sandpad";
+
+pub(super) fn sandbox_label(options: &Cli) -> Arc<str> {
+    let name = [options.zygote.as_deref(), options.box_.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| Path::new(value).file_name()?.to_str())
+        .find(|name| !name.trim().is_empty() && !name.contains(char::is_control));
+    match name {
+        Some(name) => format!("{SANDBOX} ({name})").into(),
+        None => SANDBOX.into(),
+    }
+}
+
 pub(super) struct Players {
+    label: Arc<str>,
+    launches: Arc<RwLock<Launches>>,
     bus: Connection,
     events: MessageStream,
     active: HashMap<String, Registration>,
@@ -51,7 +70,11 @@ impl Drop for Registration {
 }
 
 impl Players {
-    pub(super) async fn new(bus: Connection) -> Result<Self, Error> {
+    pub(super) async fn new(
+        bus: Connection,
+        launches: Arc<RwLock<Launches>>,
+        label: Arc<str>,
+    ) -> Result<Self, Error> {
         let events = MessageStream::from(&bus);
         let proxy = DBusProxy::new(&bus).await?;
         request::watch_names(&bus, None).await?;
@@ -67,6 +90,8 @@ impl Players {
             )
             .await?;
         let mut players = Self {
+            label,
+            launches,
             bus: bus.clone(),
             events,
             active: HashMap::new(),
@@ -91,11 +116,12 @@ impl Players {
         }
         let refresh = Arc::new(Notify::new());
         let source = Source {
+            label: Arc::clone(&self.label),
             bus: self.bus.clone(),
             owner: owner.clone(),
             refresh: refresh.clone(),
         };
-        let task = tokio::spawn(source.run());
+        let task = tokio::spawn(source.run(Arc::clone(&self.launches)));
         self.active.insert(
             name,
             Registration {
@@ -142,6 +168,7 @@ impl Players {
 }
 
 struct Source {
+    label: Arc<str>,
     bus: Connection,
     owner: OwnedUniqueName,
     refresh: Arc<Notify>,
@@ -190,10 +217,18 @@ impl Source {
         Ok(())
     }
 
-    async fn run(self) {
+    async fn run(self, launches: Arc<RwLock<Launches>>) {
+        let desktop = match bounded(request::application(&self.bus, &self.owner, &launches)).await {
+            Ok(Some(Application::Desktop(id))) => Some(id),
+            Ok(_) => None,
+            Err(error) => {
+                warn(format!("mediactl: cannot identify player: {error}"));
+                None
+            }
+        };
         let mut retry = FIRST_RETRY;
         loop {
-            let result = match bounded(self.publish()).await {
+            let result = match bounded(self.publish(desktop.as_deref())).await {
                 Ok(publication) => {
                     retry = FIRST_RETRY;
                     self.serve(publication).await
@@ -210,15 +245,18 @@ impl Source {
         }
     }
 
-    async fn publish(&self) -> Result<Publication, Error> {
+    async fn publish(&self, desktop: Option<&str>) -> Result<Publication, Error> {
         let (state, current) = watch::channel(self.state().await?);
         let (send, commands) = mpsc::channel(1);
-        let host = zbus::connection::Builder::session()?
+        let builder = zbus::connection::Builder::session()?
             .method_timeout(SETUP_TIMEOUT)
-            .serve_at(PATH, player::Root)?
-            .serve_at(PATH, player::Player { current, send })?
-            .build()
-            .await?;
+            .serve_at(PATH, player::Player { current, send })?;
+        let host = match desktop {
+            Some(id) => builder.serve_at(PATH, player::Desktop(id.to_owned()))?,
+            None => builder.serve_at(PATH, player::Sandbox(Arc::clone(&self.label)))?,
+        }
+        .build()
+        .await?;
         let id = host
             .unique_name()
             .ok_or(Error::Peer)?

@@ -24,10 +24,10 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Child;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, RwLock};
 use tokio::time::timeout;
 
 /// D-Bus well-known name and path used by desktop portal clients.
@@ -72,9 +72,8 @@ pub enum Error {
     Copy(#[from] tokio::task::JoinError),
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Grants {
-    mediactl: bool,
+    mediactl: Option<Arc<str>>,
     colorpick: bool,
     screencast: bool,
     persistent: bool,
@@ -83,7 +82,7 @@ pub(crate) struct Grants {
 impl Grants {
     pub(crate) fn from_cli(options: &crate::cli::Cli) -> Self {
         Self {
-            mediactl: options.mediactl(),
+            mediactl: options.mediactl().then(|| media::sandbox_label(options)),
             colorpick: options.colorpick(),
             screencast: options.screencast(),
             persistent: options.persistent_screencast(),
@@ -95,7 +94,7 @@ pub(crate) struct Bridge {
     grants: Grants,
     bus: bus::Prepared,
     files: Option<Files>,
-    control: Option<UnixListener>,
+    control: UnixListener,
     launches: Launches,
 }
 
@@ -113,9 +112,7 @@ impl Bridge {
             let process = pidfd_open(getpid(), PidfdFlags::empty()).map_err(io::Error::from)?;
             launches.record(process.as_fd(), app)?;
         }
-        let control = (grants.colorpick || grants.screencast)
-            .then(control::bind)
-            .transpose()?;
+        let control = control::bind()?;
         let bus = bus::Prepared::bind(runtime, root, args)?;
         Ok(Self {
             bus,
@@ -192,51 +189,13 @@ async fn bounded<T>(
 }
 
 struct Services {
+    control: tokio::net::UnixListener,
+    launches: Arc<RwLock<Launches>>,
     portal: Option<Endpoint>,
     players: Option<media::Players>,
 }
 
 impl Services {
-    async fn new(
-        bus: &bus::Bus,
-        listener: Option<UnixListener>,
-        launches: Launches,
-        grants: Grants,
-        files: Option<screenshot::View>,
-    ) -> Result<Self, Error> {
-        let portal = match listener {
-            Some(listener) => Some(Endpoint::new(bus, listener, launches, grants, files).await?),
-            None => None,
-        };
-        let players = if grants.mediactl {
-            Some(media::Players::new(bus.connect().await?).await?)
-        } else {
-            None
-        };
-        Ok(Self { portal, players })
-    }
-
-    async fn serve(self) -> Result<(), Error> {
-        match (self.portal, self.players) {
-            (Some(portal), Some(players)) => tokio::select! {
-                result = portal.serve() => result,
-                result = players.serve() => result,
-            },
-            (Some(portal), None) => portal.serve().await,
-            (None, Some(players)) => players.serve().await,
-            (None, None) => Err(Error::Startup),
-        }
-    }
-}
-
-struct Endpoint {
-    control: tokio::net::UnixListener,
-    messages: zbus::MessageStream,
-    requests: request::Requests,
-    launches: Launches,
-}
-
-impl Endpoint {
     async fn new(
         bus: &bus::Bus,
         listener: UnixListener,
@@ -245,31 +204,58 @@ impl Endpoint {
         files: Option<screenshot::View>,
     ) -> Result<Self, Error> {
         let control = tokio::net::UnixListener::from_std(listener)?;
-        let (connection, messages) = bus.reserve().await?;
-        let requests = request::Requests::new(connection, grants, files).await?;
+        let launches = Arc::new(RwLock::new(launches));
+        let portal = if grants.colorpick || grants.screencast {
+            let (connection, messages) = bus.reserve().await?;
+            let requests = request::Requests::new(connection, &grants, files).await?;
+            Some(Endpoint { messages, requests })
+        } else {
+            None
+        };
+        let players = if let Some(label) = grants.mediactl {
+            Some(media::Players::new(bus.connect().await?, Arc::clone(&launches), label).await?)
+        } else {
+            None
+        };
         Ok(Self {
             control,
-            messages,
-            requests,
             launches,
+            portal,
+            players,
         })
     }
 
-    async fn serve(mut self) -> Result<(), Error> {
-        loop {
-            tokio::select! {
-                incoming = self.control.accept() => {
-                    let (stream, _address) = incoming?;
-                    if let Err(error) = bounded(control::receive(stream, &mut self.launches)).await {
-                        warn(format!("portal join: {error}"));
-                    }
+    async fn serve(self) -> Result<(), Error> {
+        tokio::try_join!(
+            control::serve(self.control, &self.launches),
+            async {
+                if let Some(portal) = self.portal {
+                    portal.serve(&self.launches).await?;
                 }
-                message = self.messages.next() => {
-                    let message = message.ok_or(Error::Disconnected)??;
-                    self.requests.dispatch(message, &self.launches).await?;
+                Ok(())
+            },
+            async {
+                if let Some(players) = self.players {
+                    players.serve().await?;
                 }
+                Ok(())
             }
+        )?;
+        Ok(())
+    }
+}
+
+struct Endpoint {
+    messages: zbus::MessageStream,
+    requests: request::Requests,
+}
+
+impl Endpoint {
+    async fn serve(mut self, launches: &RwLock<Launches>) -> Result<(), Error> {
+        while let Some(message) = self.messages.next().await {
+            self.requests.dispatch(message?, launches).await?;
         }
+        Err(Error::Disconnected)
     }
 }
 

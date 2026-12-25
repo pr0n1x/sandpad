@@ -10,7 +10,7 @@ use futures_lite::StreamExt;
 use std::collections::HashMap;
 use std::os::fd::AsFd;
 use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, RwLock};
 use zbus::fdo::DBusProxy;
 use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -75,7 +75,7 @@ pub(super) fn ownership_change(message: &Message) -> Option<(String, String, Str
 impl Requests {
     pub(super) async fn new(
         bus: Connection,
-        grants: Grants,
+        grants: &Grants,
         files: Option<View>,
     ) -> Result<Self, Error> {
         watch_names(&bus, None).await?;
@@ -96,7 +96,7 @@ impl Requests {
     pub(super) async fn dispatch(
         &mut self,
         message: Message,
-        launches: &Launches,
+        launches: &RwLock<Launches>,
     ) -> Result<(), Error> {
         self.pending.retain(|_, cancel| !cancel.is_closed());
         if let Some((name, old, new)) = ownership_change(&message) {
@@ -245,18 +245,28 @@ impl Requests {
 pub(super) async fn caller(
     bus: &Connection,
     message: &Message,
-    launches: &Launches,
+    launches: &RwLock<Launches>,
 ) -> Result<Option<Application>, Error> {
     let header = message.header();
     let sender = header.sender().ok_or(Error::Peer)?;
+    application(bus, sender, launches).await
+}
+
+pub(super) async fn application(
+    bus: &Connection,
+    owner: &zbus::names::UniqueName<'_>,
+    launches: &RwLock<Launches>,
+) -> Result<Option<Application>, Error> {
     let Ok(credentials) = DBusProxy::new(bus)
         .await?
-        .get_connection_credentials(sender.clone().into())
+        .get_connection_credentials(owner.clone().into())
         .await
     else {
         return Ok(None);
     };
     Ok(launches
+        .read()
+        .await
         .identify(credentials.process_fd().map(AsFd::as_fd))
         .ok()
         .cloned())

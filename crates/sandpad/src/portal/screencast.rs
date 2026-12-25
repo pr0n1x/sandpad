@@ -9,7 +9,7 @@ use futures_lite::StreamExt;
 use rustix::net::{sockopt, AddressFamily, SocketType};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock, Semaphore};
 use zbus::message::Type;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, Message, MessageStream};
@@ -86,7 +86,7 @@ impl Sessions {
         message: &Message,
         interface: &str,
         member: &str,
-        launches: &Launches,
+        launches: &RwLock<Launches>,
         pending: &mut Pending,
     ) -> Result<bool, Error> {
         if interface == PROPERTIES {
@@ -181,7 +181,7 @@ impl Sessions {
         &self,
         message: &Message,
         member: &str,
-        launches: &Launches,
+        launches: &RwLock<Launches>,
     ) -> Result<bool, Error> {
         let name = match member {
             "Get" => match message.body().deserialize::<(&str, &str)>() {
