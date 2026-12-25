@@ -321,7 +321,7 @@ assert not list(runtime.glob('sandpad-bus-*'))
 # Test both UID mappings with a client that sends its numeric UID to EXTERNAL.
 probe = "import dbus; assert dbus.SessionBus().get_name_owner('org.freedesktop.portal.Desktop')"
 for flags in (['--root'], ['-Z']):
-    subprocess.run(command + flags + ['/usr/bin/python3', '-c', probe],
+    subprocess.run(command + ['-a', 'mediactl'] + flags + ['/usr/bin/python3', '-c', probe],
                    env=environment, timeout=timeout, check=True)
 
 # A local failure must leave the app blocked, including a named launch.
@@ -331,4 +331,4 @@ bad = dict(environment, PATH=root + ':' + environment['PATH'])
 failed = subprocess.run(command + ['echo', 'started'], env=bad, timeout=timeout,
                         capture_output=True)
 assert failed.returncode != 0 and not failed.stdout, failed
-assert b'private portal bus did not start' in failed.stderr, failed.stderr
+assert b'private session bus did not start' in failed.stderr, failed.stderr

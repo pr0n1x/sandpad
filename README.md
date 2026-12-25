@@ -100,7 +100,8 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   at `$XDG_RUNTIME_DIR/bus`. Apps in the same sandbox can find each other
   there. For example, Firefox uses the bus to ask its running instance
   for a new window. With a capture grant Sandpad also serves a filtered
-  desktop portal on this bus.
+  desktop portal on this bus. With `-a mediactl`, the desktop can play
+  and pause sandbox players.
   The webcam is not either, unless granted with `-a camera`, nor are USB
   and HID devices without `-a usb`.
 - **System appearance**: the host's theme configs (`~/.config/kdeglobals`,
@@ -377,6 +378,27 @@ for `-p NAME` and `--save-profile NAME`.
       and re-sends each event inside. libudev accepts them because the
       sender's uid is the app's own.
   - `x11` — same as `-x`.
+  - `mediactl` — let desktop media keys and widgets play, pause and
+    toggle playback in apps that support MPRIS. The desktop chooses
+    which player receives a media key. Each player appears as **Sandpad**.
+    Host clients can see playback status and control availability.
+    Track titles, URLs and artwork stay private. The bridge does not
+    forward volume, seeking, track changes or requests to open a URI.
+
+    For example, to keep camera access and add media keys for Firefox,
+    use the following command.
+
+    ```sh
+    sandpad -b runet -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox
+    ```
+
+    In an existing launcher, add `mediactl` to the grants on each
+    desktop action and keep the other options. Close that sandbox's
+    Firefox before relaunching it. The grant applies to the whole
+    sandbox, including joined apps. Any of them can register a player
+    and influence desktop selection. Up to 16 players per sandbox can
+    appear at once. If the desktop bus restarts, Sandpad reconnects
+    and publishes live players again.
   - `colorpick` — let apps ask the desktop to select a pixel and return
     its RGB color through `org.freedesktop.portal.Screenshot.PickColor`.
     Try the [EyeDropper demo](https://georapbox.github.io/eye-dropper-element/)
@@ -798,6 +820,8 @@ with `-r`.
 ## Requirements
 
 - `bubblewrap` (`apt install bubblewrap`)
+- `-a mediactl` needs `dbus-daemon` and a desktop controller that
+  supports MPRIS. It works independently of desktop capture grants.
 - Desktop capture grants need a systemd user manager, `systemd-run` with
   `--expand-environment=no`, unified cgroups, a kernel providing
   `SO_PEERPIDFD` for joins, and `dbus-daemon` with `ProcessFD` support.

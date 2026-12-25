@@ -2912,3 +2912,27 @@ fn wayland_file_drops_through_a_private_compositor() {
     let status = wait_for(&mut test, SCENARIO_LIMIT);
     assert!(status.success(), "Wayland compositor: {status}");
 }
+
+#[test]
+fn mediactl_publishes_only_playback_controls_on_a_mock_bus() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    require!(
+        have("dbus-daemon")
+            && Command::new("/usr/bin/python3")
+                .args(["-c", "import dbus, gi"])
+                .status()
+                .is_ok_and(|status| status.success()),
+        "D-Bus test programs unavailable"
+    );
+    let s = Scratch::new("media");
+    let mut test = Command::new("/usr/bin/python3")
+        .args(["-c", include_str!("media_host.py"), SANDPAD])
+        .arg(&s.dir)
+        .arg(include_str!("media_player.py"))
+        .arg(GONE_TIMEOUT.as_secs().to_string())
+        .spawn()
+        .unwrap();
+    // Includes two desktop bus starts, multiple sandboxes and a daemon teardown.
+    const SCENARIO_LIMIT: Duration = Duration::from_secs(60);
+    assert!(wait_for(&mut test, SCENARIO_LIMIT).success());
+}

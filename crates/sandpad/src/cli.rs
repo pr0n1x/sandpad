@@ -255,6 +255,7 @@ Known permissions:
            whether the command may run as root in the sandbox (a
            dialog per request); root means the box's own system
            layer, never the host
+  mediactl  let the desktop play and pause sandbox media via MPRIS
   colorpick  pick a color through the desktop portal
   screenshot  interactive screenshots and color picking
   screenshot:noninteractive  also accept non-interactive requests
@@ -332,6 +333,7 @@ pub enum Permission {
     Root,
     Docker,
     Dndwhost,
+    Mediactl,
     Colorpick,
     Screenshot,
     #[value(name = "screenshot:noninteractive")]
@@ -775,6 +777,10 @@ impl Cli {
         }
     }
 
+    pub fn mediactl(&self) -> bool {
+        self.permits(Permission::Mediactl)
+    }
+
     pub fn dndwhost(&self) -> bool {
         self.permits(Permission::Dndwhost)
     }
@@ -800,6 +806,7 @@ impl Cli {
             (self.askroot(), "root"),
             (self.docker(), "docker"),
             (self.dndwhost(), "dndwhost"),
+            (self.mediactl(), "mediactl"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -1308,7 +1315,7 @@ mod tests {
             "-6",
             "-l",
             "9999",
-            "-a=usb,root",
+            "-a=usb,root,mediactl",
             "-x",
             "-i",
             "-w",
@@ -1339,6 +1346,7 @@ mod tests {
         assert_eq!(run.out_if(), Some("eth1"));
         assert!(run.via_ifs().is_empty());
         assert_eq!(run.listen(), Listen::None);
+        assert!(!run.mediactl());
         assert!(run.camera() && !run.usb() && !run.askroot() && !run.x11());
         assert_eq!(run.joining(), Joining::Detached);
         assert_eq!(run.bind_args.len(), 1);

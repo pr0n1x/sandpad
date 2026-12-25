@@ -339,7 +339,7 @@ mod tests {
             "-l",
             "53/udp",
             "-x",
-            "-a=usb,camera,root,docker",
+            "-a=usb,camera,root,docker,mediactl,screencast",
             "--root",
             "--snap",
             "--tz",
@@ -362,10 +362,11 @@ mod tests {
         ];
         let original = cli::parse(options.map(String::from).to_vec()).unwrap();
         let table = profile_table(&original);
-        assert_eq!(table["allow"].as_array().unwrap().len(), 4);
+        assert_eq!(table["allow"].as_array().unwrap().len(), 6);
         assert_eq!(table["bind-2"].as_str(), Some("/a/sub"));
         let saved = settings("work", &table).unwrap();
         saved.validate().unwrap();
+        assert!(saved.mediactl() && saved.camera() && saved.screencast());
         assert_eq!(saved.to_args(), original.to_args());
         assert_eq!(saved.bind_args, original.bind_args);
     }

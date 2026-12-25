@@ -341,7 +341,8 @@ pub fn run() -> Result<ExitCode, RunError> {
     // basic-store cookies and passwords stop decrypting), the portals,
     // at-spi, gvfs. Without service directories a name nobody owns just
     // doesn't exist, as on a bus-less sandbox before
-    let bus_wrap: Vec<String> = if identity.is_none() && util::exists("dbus-daemon") {
+    let managed_bus = identity.is_some() || opts.mediactl();
+    let bus_wrap: Vec<String> = if !managed_bus && util::exists("dbus-daemon") {
         [
             "sh",
             "-c",
@@ -397,9 +398,9 @@ pub fn run() -> Result<ExitCode, RunError> {
         || opts.askroot()
         || opts.dndwhost()
         || docker_socket.is_some()
-        || identity.is_some())
-    .then(net::Pipes::new)
-    .transpose()?;
+        || managed_bus)
+        .then(net::Pipes::new)
+        .transpose()?;
 
     // -a root mounts the --root view too: the root service writes the
     // system layer as uid 0, which the plain view's bookkeeping would deny
@@ -645,7 +646,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // preload works inside too (/usr is bound) and silently overrides the
     // app's own decoration setting (e.g. firefox's titlebar checkbox): strip
     // it. --root prepends the shim
-    if bus_wrap.is_empty() && identity.is_none() {
+    if bus_wrap.is_empty() && !managed_bus {
         push(&mut args, &["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
     } else {
         push(
@@ -653,7 +654,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             &[
                 "--setenv",
                 "DBUS_SESSION_BUS_ADDRESS",
-                &if identity.is_some() {
+                &if managed_bus {
                     portal::address(&runtime)
                 } else {
                     format!("unix:path={}/bus", runtime.display())
@@ -715,6 +716,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.root, "--root");
         flag(snap, "--snap");
         flag(opts.askroot(), "-a root");
+        flag(opts.mediactl(), "-a mediactl");
         for grant in opts.portal_grants() {
             flag(true, &format!("-a {grant}"));
         }
@@ -955,11 +957,11 @@ pub fn run() -> Result<ExitCode, RunError> {
         })
         .transpose()?;
 
-    let portal = identity
-        .map(|app| {
+    let portal = managed_bus
+        .then(|| {
             portal::Bridge::bind(
                 &runtime,
-                keep.is_none().then_some(app),
+                identity.filter(|_| keep.is_none()),
                 portal::Grants::from_cli(&opts),
                 opts.screenshot()
                     .then(|| portal::Files::new(&home, &bx.home, &bound, opts.noninteractive())),

@@ -1,9 +1,10 @@
-//! An owner-managed portal endpoint on the sandbox's private session bus.
+//! Owner-managed desktop services on the sandbox's private session bus.
 
 mod bus;
 mod control;
 mod host;
 mod identity;
+mod media;
 mod request;
 mod screencast;
 mod screenshot;
@@ -40,27 +41,29 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error(transparent)]
     Identity(#[from] IdentityError),
-    #[error("desktop portal bridge I/O")]
+    #[error("desktop bridge I/O")]
     Io(#[from] io::Error),
-    #[error("private portal bus did not start")]
+    #[error("private session bus did not start")]
     Startup,
-    #[error("desktop portal peer verification failed")]
+    #[error("desktop bridge peer verification failed")]
     Peer,
-    #[error("desktop portal bus error")]
+    #[error("desktop bridge bus error")]
     Bus(#[from] zbus::Error),
-    #[error("desktop portal bus request failed")]
+    #[error("desktop bridge bus request failed")]
     Request(#[from] zbus::fdo::Error),
-    #[error("invalid desktop portal bus name")]
+    #[error("invalid desktop bridge bus name")]
     Name(#[from] zbus::names::Error),
     #[error("cannot register desktop ID {id}")]
     Registration {
         id: String,
         source: Box<zbus::Error>,
     },
-    #[error("desktop portal handshake timed out")]
+    #[error("desktop bridge handshake timed out")]
     Timeout(#[from] tokio::time::error::Elapsed),
-    #[error("desktop portal disconnected")]
+    #[error("desktop bridge disconnected")]
     Disconnected,
+    #[error("invalid media player state")]
+    PlayerState,
     #[error("invalid desktop portal response")]
     Response,
     #[error("unsafe private screenshot destination")]
@@ -71,6 +74,7 @@ pub enum Error {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Grants {
+    mediactl: bool,
     colorpick: bool,
     screencast: bool,
     persistent: bool,
@@ -79,6 +83,7 @@ pub(crate) struct Grants {
 impl Grants {
     pub(crate) fn from_cli(options: &crate::cli::Cli) -> Self {
         Self {
+            mediactl: options.mediactl(),
             colorpick: options.colorpick(),
             screencast: options.screencast(),
             persistent: options.persistent_screencast(),
@@ -90,7 +95,7 @@ pub(crate) struct Bridge {
     grants: Grants,
     bus: bus::Prepared,
     files: Option<Files>,
-    control: UnixListener,
+    control: Option<UnixListener>,
     launches: Launches,
 }
 
@@ -108,7 +113,9 @@ impl Bridge {
             let process = pidfd_open(getpid(), PidfdFlags::empty()).map_err(io::Error::from)?;
             launches.record(process.as_fd(), app)?;
         }
-        let control = control::bind()?;
+        let control = (grants.colorpick || grants.screencast)
+            .then(control::bind)
+            .transpose()?;
         let bus = bus::Prepared::bind(runtime, root, args)?;
         Ok(Self {
             bus,
@@ -135,12 +142,12 @@ impl Bridge {
             .spawn(move || {
                 runtime.block_on(async move {
                     let setup =
-                        Endpoint::new(&bus, self.control, self.launches, self.grants, files);
+                        Services::new(&bus, self.control, self.launches, self.grants, files);
                     let endpoint = match bounded(setup).await {
                         Ok(endpoint) => endpoint,
                         Err(error) => {
                             if ready.send(Err(error)).is_err() {
-                                warn("portal startup receiver closed");
+                                warn("desktop bridge startup receiver closed");
                             }
                             return;
                         }
@@ -152,7 +159,7 @@ impl Bridge {
                         _ = shutdown => (),
                         result = endpoint.serve() => {
                             if let Err(error) = result {
-                                warn(format!("desktop portal: {error}"));
+                                warn(format!("desktop bridge: {error}"));
                             }
                             if let Err(error) = pidfd_send_signal(sandbox, Signal::KILL) {
                                 if error != rustix::io::Errno::SRCH {
@@ -182,6 +189,44 @@ async fn bounded<T>(
     operation: impl std::future::Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     timeout(SETUP_TIMEOUT, operation).await?
+}
+
+struct Services {
+    portal: Option<Endpoint>,
+    players: Option<media::Players>,
+}
+
+impl Services {
+    async fn new(
+        bus: &bus::Bus,
+        listener: Option<UnixListener>,
+        launches: Launches,
+        grants: Grants,
+        files: Option<screenshot::View>,
+    ) -> Result<Self, Error> {
+        let portal = match listener {
+            Some(listener) => Some(Endpoint::new(bus, listener, launches, grants, files).await?),
+            None => None,
+        };
+        let players = if grants.mediactl {
+            Some(media::Players::new(bus.connect().await?).await?)
+        } else {
+            None
+        };
+        Ok(Self { portal, players })
+    }
+
+    async fn serve(self) -> Result<(), Error> {
+        match (self.portal, self.players) {
+            (Some(portal), Some(players)) => tokio::select! {
+                result = portal.serve() => result,
+                result = players.serve() => result,
+            },
+            (Some(portal), None) => portal.serve().await,
+            (None, Some(players)) => players.serve().await,
+            (None, None) => Err(Error::Startup),
+        }
+    }
 }
 
 struct Endpoint {

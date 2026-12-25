@@ -155,7 +155,7 @@ impl Prepared {
 }
 
 impl Bus {
-    pub(super) async fn reserve(&self) -> Result<(Connection, MessageStream), Error> {
+    pub(super) async fn connect(&self) -> Result<Connection, Error> {
         let bus = zbus::connection::Builder::address(self.address.as_str())?
             .user_id(self.uid)
             .method_timeout(SETUP_TIMEOUT)
@@ -167,6 +167,11 @@ impl Bus {
         {
             return Err(Error::Peer);
         }
+        Ok(bus)
+    }
+
+    pub(super) async fn reserve(&self) -> Result<(Connection, MessageStream), Error> {
+        let bus = self.connect().await?;
         let stream = MessageStream::from(&bus);
         let reply = bus
             .request_name_with_flags(DESTINATION, RequestNameFlags::DoNotQueue.into())

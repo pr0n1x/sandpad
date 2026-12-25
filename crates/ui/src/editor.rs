@@ -175,6 +175,7 @@ pub struct Draft {
     pub listen_ports: Entity<InputState>,
     pub x11: bool,
     pub camera: bool,
+    pub mediactl: bool,
     pub usb: bool,
     pub askroot: bool,
     pub docker: bool,
@@ -410,6 +411,7 @@ impl Draft {
             daemon: false,
             x11: false,
             camera: false,
+            mediactl: false,
             usb: false,
             askroot: false,
             docker: false,
@@ -500,6 +502,7 @@ impl Draft {
         self.daemon = o.daemon;
         self.x11 = o.x11();
         self.camera = o.camera();
+        self.mediactl = o.mediactl();
         self.usb = o.usb();
         self.askroot = o.askroot();
         self.docker = o.docker();
@@ -650,6 +653,7 @@ impl Draft {
         o.x11_flag = self.x11;
         o.permissions = [
             (self.camera, Permission::Camera),
+            (self.mediactl, Permission::Mediactl),
             (self.usb, Permission::Usb),
             (self.askroot, Permission::Root),
             (self.docker, Permission::Docker),
@@ -1443,6 +1447,16 @@ impl Draft {
                                 }
                             },
                         )),
+                ))
+                .child(row(
+                    "Media controls",
+                    check(
+                        "mediactl",
+                        "Let the desktop play and pause media  -a mediactl",
+                        self.mediactl,
+                        cx,
+                        |d, v| d.mediactl = v,
+                    ),
                 ))
                 .child(row(
                     "File drag and drop",

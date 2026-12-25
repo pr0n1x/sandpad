@@ -73,7 +73,7 @@ crates/sandpad/          the launcher (binary `sandpad`, and a library of the sa
   src/lib.rs             the whole run: options → bwrap arguments → join or start
   src/cli.rs             the options (clap): `Cli`, parsed and written back; public, sandpad-ui uses it
   src/profile.rs         named options, confirmation and atomic file replacement
-  src/portal/            private portal bus, launch attribution, host peers and capture sessions
+  src/portal/            managed private bus, capture portal, launch attribution and media controls
   src/boxdir.rs          the box: paths, system layers (fuse-overlayfs), LayerLock
   src/join.rs            registry of running sandboxes, entering one, the daemon's locks
   src/net.rs             starting bwrap with helpers: pasta, sysctls, signal forwarding
@@ -368,6 +368,37 @@ fails. The child has no error to return once it exists: it prints on the
 stderr it inherited and ends with 125 or 127, which the parent returns
 as the command's status.
 
+### Managed private session bus
+
+With `-a mediactl` or a desktop capture grant, the sandbox owner starts
+a private `dbus-daemon` while bwrap is blocked. Its socket directory is
+bound read-only at `$XDG_RUNTIME_DIR/sandpad-portal`. The conventional
+`bus` path points there. For `--root` the daemon enters the sandbox's
+user namespace so EXTERNAL authentication sees UID 0. The daemon has no
+service activation directories. Its policy restricts monitoring,
+eavesdropping and portal signals. A worker checks the daemon credentials
+for each enabled service and reports readiness before the app starts.
+The owner stops the worker and reaps the bus on exit. Losing the local
+endpoint stops the sandbox.
+
+### Media controls (`-a mediactl`)
+
+`portal/media.rs` watches private MPRIS ownership and property changes
+before listing players. Each registration pins a unique private owner.
+Up to 16 per sandbox run concurrently. Further registrations wait for
+a slot. Loss of a name cancels its task and drops its host connection.
+A replacement starts with a fresh connection and a distinct MPRIS name
+derived from the host bus's unique connection name.
+
+`portal/media/player.rs` serves the MPRIS root and Player interfaces
+on the host. It supplies a generic identity and empty metadata. Only
+validated playback status and the control, play and pause flags come
+from the private player. A notification triggers a fresh property read.
+The worker publishes changes and serializes argument-free Play, Pause
+and PlayPause calls to that owner. Calls have a five-second deadline.
+After a host disconnect the worker retries with backoff and refreshes
+state before publishing again. Playback commands are never replayed.
+
 ### Private desktop portal
 
 The `portal` library associates a systemd user scope with each invocation
@@ -388,16 +419,9 @@ scope through the kernel's peer process descriptor. Later registrations
 prune vanished scopes. The scope and application ID stay out of the
 zygote key. The grant is part of the key.
 
-While bwrap is blocked the owner starts a private `dbus-daemon` and
-binds its socket directory read-only at `$XDG_RUNTIME_DIR/sandpad-portal`.
-The conventional `bus` path points there. For `--root` the daemon enters
-the sandbox's user namespace so EXTERNAL authentication sees UID 0.
-The daemon has no service activation directories. Its policy restricts
-monitoring, eavesdropping and portal signals. A worker checks the daemon
-credentials, reserves `org.freedesktop.portal.Desktop` exclusively and
-verifies the owner and process descriptor before reporting readiness.
-The owner stops the worker and reaps the bus on exit. Losing the local
-endpoint stops the sandbox.
+For capture, the worker reserves `org.freedesktop.portal.Desktop`
+exclusively on the managed bus and verifies the owner and process
+descriptor before reporting readiness.
 
 The bridge handles screenshot properties locally. It checks grants and
 arguments before opening a host connection for the caller's identity. It pins the portal's
