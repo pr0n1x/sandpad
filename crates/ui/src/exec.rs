@@ -240,14 +240,11 @@ fn expand(arg: &str, desktop: &str) -> Option<String> {
 }
 
 /// Check the same value that the desktop will pass to the launcher.
-pub fn desktop_id(
-    mut opts: Cli,
-    target: &std::path::Path,
-) -> Result<Option<String>, cli::CliError> {
-    if let Some(location) = &mut opts.desktop {
+pub fn app_id(mut opts: Cli, target: &std::path::Path) -> Result<Option<String>, cli::CliError> {
+    if let Some(location) = &mut opts.app_id {
         *location = expand(location, &target.to_string_lossy()).unwrap_or_default();
     }
-    opts.desktop_id()
+    opts.app_id()
 }
 
 /// Test launches have a desktop entry, even when no files or URLs are opened.
@@ -293,20 +290,33 @@ mod tests {
 
     #[test]
     fn desktop_entry_expands_once_only_at_launch() {
-        let exec = "sandpad --desktop %k -p runet firefox %U";
+        let exec = "sandpad --app-id %k -p runet firefox %U";
         let saved = Launch::parse(exec).unwrap().to_exec();
         assert_eq!(saved, exec);
         let path = "/home/me/Apps %%/org.mozilla.firefox.runet.desktop";
         let launch = Launch::parse(&saved).unwrap();
         assert_eq!(
-            desktop_id(launch.opts, path.as_ref()).unwrap().as_deref(),
+            app_id(launch.opts, path.as_ref()).unwrap().as_deref(),
             Some("org.mozilla.firefox.runet")
         );
         assert_eq!(
             command(&saved, path),
-            ["sandpad", "--desktop", path, "-p", "runet", "firefox"]
+            ["sandpad", "--app-id", path, "-p", "runet", "firefox"]
         );
         assert_eq!(command("app %%k %F", path), ["app", "%k"]);
+    }
+
+    #[test]
+    fn direct_id_and_explicit_desktop_grants_survive_edits() {
+        let exec = "sandpad --app-id org.example.App -a=desktop,audio app %U";
+        let launch = Launch::parse(exec).unwrap();
+        assert_eq!(launch.to_exec(), exec);
+        assert_eq!(
+            app_id(launch.opts, "other.desktop".as_ref())
+                .unwrap()
+                .as_deref(),
+            Some("org.example.App")
+        );
     }
 
     #[test]

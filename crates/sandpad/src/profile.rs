@@ -145,7 +145,7 @@ fn settings(name: &str, table: &Table) -> Result<Cli, ProfileError> {
                     .join(",");
                 args.push(format!("--{key}={list}"));
             }
-            "box" | "desktop" | "timezone" | "machine-id" | "zygote" | "chdir" | "ip-route"
+            "box" | "app-id" | "timezone" | "machine-id" | "zygote" | "chdir" | "ip-route"
             | "ip6-route" | "listen" | "bind" | "workdir" | "ro-bind" | "own" => {
                 args.push(format!("--{key}={}", string()?));
             }
@@ -173,7 +173,7 @@ fn profile_table(opts: &Cli) -> Table {
 
     for (name, setting) in [
         ("box", &opts.box_),
-        ("desktop", &opts.desktop),
+        ("app-id", &opts.app_id),
         ("timezone", &opts.timezone),
         ("machine-id", &opts.machine_id),
         ("zygote", &opts.zygote),
@@ -443,6 +443,8 @@ mod tests {
     #[test]
     fn allow_strings_and_arrays_grant_the_same_access() {
         for (string, array) in [
+            (r#""desktop""#, r#"["desktop"]"#),
+            (r#""desktop,audio""#, r#"["desktop", "audio"]"#),
             (r#""camera""#, r#"["camera"]"#),
             (r#""colorpick""#, r#"["colorpick"]"#),
             (r#""dndwhost""#, r#"["dndwhost"]"#),

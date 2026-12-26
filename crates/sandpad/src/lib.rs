@@ -19,7 +19,7 @@ mod uevent;
 mod unroot;
 mod util;
 
-use cli::Joining;
+use cli::{Joining, Permission};
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -114,7 +114,7 @@ pub fn run() -> Result<ExitCode, RunError> {
             opts.validate()?;
         }
     }
-    opts.desktop_id()?;
+    opts.app_id()?;
     if let Some(zone) = &opts.timezone {
         timezone::validate(zone)?;
     }
@@ -122,7 +122,7 @@ pub fn run() -> Result<ExitCode, RunError> {
         profiles.save(&name, &opts)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let identify = opts.portal() || (opts.mediactl() && opts.desktop.is_some());
+    let identify = opts.portal() || (opts.mediactl() && opts.app_id.is_some());
     if identify && !opts.cmd.is_empty() {
         portal::enter().map_err(portal::Error::from)?;
     }
@@ -467,6 +467,10 @@ pub fn run() -> Result<ExitCode, RunError> {
         }
     }
 
+    let display = opts.permits(Permission::Wayland);
+    let gpu = opts.permits(Permission::Gpu);
+    let audio = opts.permits(Permission::Audio);
+    let appearance = opts.permits(Permission::Appearance);
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
     let h = |rel: &str| home.join(rel).into_os_string();
 
@@ -520,10 +524,10 @@ pub fn run() -> Result<ExitCode, RunError> {
     if opts.usb() {
         args.extend(usb_args);
     } else {
-        push(
-            &mut args,
-            &["--dev", "/dev", "--dev-bind", "/dev/dri", "/dev/dri"],
-        );
+        push(&mut args, &["--dev", "/dev"]);
+        if gpu {
+            push(&mut args, &["--dev-bind", "/dev/dri", "/dev/dri"]);
+        }
         args.extend(camera_args);
     }
     // securityfs hidden: Ubuntu's dbus-daemon mediates its clients through
@@ -543,27 +547,36 @@ pub fn run() -> Result<ExitCode, RunError> {
             "/tmp",
         ],
     );
-    args.extend(x11_args);
+    if opts.x11() {
+        args.extend(x11_args);
+    } else {
+        push(
+            &mut args,
+            &["--unsetenv", "DISPLAY", "--unsetenv", "XAUTHORITY"],
+        );
+    }
     args.extend([
         "--bind".into(),
         bx.home.clone().into_os_string(),
         home.clone().into_os_string(),
     ]);
-    // system appearance (dark/light theme): host toolkit configs, read-only.
-    // GTK on Wayland takes theme and titlebar-button layout from GSettings,
-    // which override settings.ini; dconf reads its db by mmap, so no D-Bus
-    for rel in [
-        ".config/kdeglobals",
-        ".config/gtk-3.0/settings.ini",
-        ".config/gtk-4.0/settings.ini",
-        ".gtkrc-2.0",
-        ".config/qt5ct",
-        ".config/qt6ct",
-        ".themes",
-        ".icons",
-        ".config/dconf/user",
-    ] {
-        args.extend(["--ro-bind-try".into(), h(rel), h(rel)]);
+    if appearance {
+        // system appearance (dark/light theme): host toolkit configs, read-only.
+        // GTK on Wayland takes theme and titlebar-button layout from GSettings,
+        // which override settings.ini; dconf reads its db by mmap, so no D-Bus
+        for rel in [
+            ".config/kdeglobals",
+            ".config/gtk-3.0/settings.ini",
+            ".config/gtk-4.0/settings.ini",
+            ".gtkrc-2.0",
+            ".config/qt5ct",
+            ".config/qt6ct",
+            ".themes",
+            ".icons",
+            ".config/dconf/user",
+        ] {
+            args.extend(["--ro-bind-try".into(), h(rel), h(rel)]);
+        }
     }
     args.extend(bind_args);
     args.extend(app_bind_args);
@@ -584,23 +597,38 @@ pub fn run() -> Result<ExitCode, RunError> {
         runtime.clone().into_os_string(),
     ]);
     let wl = runtime.join(&wayland);
-    if opts.dndwhost() {
-        push(&mut args, &["--unsetenv", "WAYLAND_SOCKET"]);
+    push(&mut args, &["--unsetenv", "WAYLAND_SOCKET"]);
+    if display {
+        if !opts.dndwhost() {
+            args.extend([
+                "--ro-bind".into(),
+                wl.clone().into_os_string(),
+                wl.clone().into_os_string(),
+            ]);
+        }
+        args.extend(["--setenv".into(), "WAYLAND_DISPLAY".into(), wayland.into()]);
     } else {
-        args.extend([
-            "--ro-bind".into(),
-            wl.clone().into_os_string(),
-            wl.clone().into_os_string(),
-        ]);
+        push(&mut args, &["--unsetenv", "WAYLAND_DISPLAY"]);
     }
-    args.extend(["--setenv".into(), "WAYLAND_DISPLAY".into(), wayland.into()]);
-    for s in ["pipewire-0", "pulse"] {
-        let p = runtime.join(s);
-        args.extend([
-            "--ro-bind-try".into(),
-            p.clone().into_os_string(),
-            p.into_os_string(),
-        ]);
+    if audio {
+        for s in ["pipewire-0", "pulse"] {
+            let p = runtime.join(s);
+            args.extend([
+                "--ro-bind-try".into(),
+                p.clone().into_os_string(),
+                p.into_os_string(),
+            ]);
+        }
+    } else {
+        for name in [
+            "PIPEWIRE_REMOTE",
+            "PIPEWIRE_RUNTIME_DIR",
+            "PULSE_SERVER",
+            "PULSE_RUNTIME_PATH",
+            "PULSE_COOKIE",
+        ] {
+            push(&mut args, &["--unsetenv", name]);
+        }
     }
     // --root / -a root: the rootshim, into the runtime dir
     if root_view {
@@ -760,7 +788,16 @@ pub fn run() -> Result<ExitCode, RunError> {
         flag(opts.camera(), "-a camera");
         flag(opts.usb(), "-a usb");
         flag(opts.dndwhost(), "-a dndwhost");
-        if opts.dndwhost() {
+        // An empty selection must also distinguish a sandbox with no desktop mounts.
+        flag(
+            !display && !gpu && !audio && !appearance,
+            "no desktop mounts",
+        );
+        flag(display, "-a wayland");
+        flag(gpu, "-a gpu");
+        flag(audio, "-a audio");
+        flag(appearance, "-a appearance");
+        if display {
             flag(true, &format!("WAYLAND_DISPLAY={}", wl.display()));
         }
         let mut own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();

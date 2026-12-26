@@ -144,11 +144,15 @@ process's exit ([How a run fails](#how-a-run-fails)).
 
 1. **Parse** the options (`cli::parse`). The first non-option is the app;
    everything after it is the app's own. Apply the selected profile and
-   check overrides here. `Cli::desktop_id` validates the effective
-   `--desktop` value on the host. It decodes the final segment of a local
+   check overrides here. `Cli::app_id` validates the effective
+   `--app-id` value on the host. A plain ID is used verbatim. For a desktop
+   entry it decodes the final segment of a local
    file URI or takes the literal filename of a path, then removes the
    final `.desktop` suffix. The ID stays outside the sandbox shape.
-   A profile save ends the run at this step.
+   `Permission::grants` follows the same transitive implications for the
+   launcher and editor. Profile overrides replace the explicit permission
+   list before expansion. A save retains explicit desktop grants and the
+   strongest grant in each capture family, then exits.
 2. **Resolve the app** to an absolute path before changing directories.
    For a relative executable, `app_path` keeps the invocation path when
    both it and its target are shared by explicit binds and the normalized
@@ -159,11 +163,17 @@ process's exit ([How a run fails](#how-a-run-fails)).
    **mount the layers** on the host (`boxdir::mount_layer`). This takes the
    box's `LayerLock`.
 4. **Build the bwrap arguments**: namespaces, uid mapping, system dirs,
-   `/proc`, `/dev`, `/tmp`, the box home as `$HOME`, the binds, the Wayland,
-   PipeWire and PulseAudio sockets, environment edits, the in-memory helper
-   files.
+   `/proc`, `/dev`, `/tmp`, the box home as `$HOME`, the binds, environment
+   edits and the in-memory helpers. `desktop` implies `wayland`, `gpu`,
+   `audio` and `appearance`. These gate the Wayland socket, `/dev/dri`,
+   available PipeWire and PulseAudio endpoints, and host toolkit files
+   respectively. `dndwhost` provides Wayland through the relay. USB binds
+   the whole device tree independently. The same environment edits remove
+   unused display and sound connection hints on initial and joined launches.
 5. **Compute the shape**: the options that decide what a program would see
    inside, as a list of strings (`-b /path`, `-n`, `--snap`, `-w /dir`, …).
+   The shape always records desktop access, including an empty selection.
+   It uses effective grants and the Wayland endpoint when enabled.
 6. **Look for a running sandbox** of that shape or name
    (`join::Registry::find`). If there is one: **join** it and return the
    command's status. The bwrap arguments built in step 4 are not thrown
@@ -394,14 +404,14 @@ endpoint stops the sandbox.
 
 The worker shares a per-zygote launch table between media controls and
 capture. It listens for joins even when the initial command has no desktop
-ID. A desktop entry supplies the application ID. For capture without an
+ID. An explicit ID or desktop entry supplies the application ID. For capture without an
 entry the key is the absolute invocation path with symlinks intact.
 A client is identified using the private bus's `ProcessFD` and the unified
 cgroup of that process. The host checks the descriptor on both sides of
 the procfs lookup to detect exit and PID reuse. Missing credentials and
 unregistered scopes fail the lookup.
 
-For capture or for `mediactl` with `--desktop`, the launcher re-execs
+For capture or for `mediactl` with `--app-id`, the launcher re-execs
 in a fresh `systemd-run --user --scope` before taking locks. It checks
 the unit in procfs. The owner records the initial identified launch.
 Each identified join, including the first command with `-Z`, registers

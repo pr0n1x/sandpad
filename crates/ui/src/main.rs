@@ -351,7 +351,7 @@ impl SandpadUi {
         let id = text(&d.id);
         // before anything is drawn or written: is the file name free?
         let target = desktop::target_for(&dir, &id, d.existing.as_deref())?;
-        exec::desktop_id(opts, &target)?;
+        exec::app_id(opts, &target)?;
         if let Some((base, badge, out)) = d.badge_request(cx)? {
             icon::badge(&base, &badge, &out)?;
         }

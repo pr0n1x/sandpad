@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::GroupBox;
@@ -155,7 +156,7 @@ pub struct Draft {
     pub program: Entity<InputState>,
 
     // sandbox
-    pub desktop: Entity<InputState>,
+    pub app_id: Entity<InputState>,
     pub profile: Entity<InputState>,
     pub box_mode: usize,
     pub box_name: Entity<InputState>,
@@ -175,18 +176,7 @@ pub struct Draft {
     pub listen_mode: usize,
     /// -l port specs, separated by spaces
     pub listen_ports: Entity<InputState>,
-    pub x11: bool,
-    pub camera: bool,
-    pub mediactl: bool,
-    pub usb: bool,
-    pub askroot: bool,
-    pub docker: bool,
-    pub dndwhost: bool,
-    pub colorpick: bool,
-    pub screenshot: bool,
-    pub noninteractive: bool,
-    pub screencast: bool,
-    pub persistent_screencast: bool,
+    permissions: Vec<Permission>,
     pub root: bool,
     pub snap: bool,
     /// --own paths: no field of their own yet, kept as the launcher has them
@@ -392,7 +382,12 @@ impl Draft {
             badge_flag: choice(window, cx, flags, 0),
             badge_out: input(window, cx, "installed as", ""),
             program: input(window, cx, "/usr/bin/program", ""),
-            desktop: input(window, cx, "%k for this launcher, or a .desktop path", ""),
+            app_id: input(
+                window,
+                cx,
+                "App ID, %k for this launcher, or a .desktop path",
+                "",
+            ),
             profile: input(window, cx, "optional name from ~/sandpad/profile.toml", ""),
             box_mode: 0,
             box_name: input(window, cx, "box name, or a directory", ""),
@@ -414,18 +409,7 @@ impl Draft {
             listen_mode: 0,
             listen_ports: input(window, cx, "8080 8000-8010 8443:443 5353/udp", ""),
             daemon: false,
-            x11: false,
-            camera: false,
-            mediactl: false,
-            usb: false,
-            askroot: false,
-            docker: false,
-            dndwhost: false,
-            colorpick: false,
-            screenshot: false,
-            noninteractive: false,
-            screencast: false,
-            persistent_screencast: false,
+            permissions: Vec::new(),
             root: false,
             snap: false,
             own: Vec::new(),
@@ -493,7 +477,7 @@ impl Draft {
         self.ipv6 = o.ipv6;
         self.no_map_gw = o.no_map_gw;
         for (field, text) in [
-            (self.desktop.clone(), &o.desktop),
+            (self.app_id.clone(), &o.app_id),
             (self.profile.clone(), &o.profile),
             (self.timezone.clone(), &o.timezone),
             (self.machine_id.clone(), &o.machine_id),
@@ -507,18 +491,10 @@ impl Draft {
         self.listen_mode = mode;
         self.set_text(&self.listen_ports.clone(), &ports.join(" "), window, cx);
         self.daemon = o.daemon;
-        self.x11 = o.x11();
-        self.camera = o.camera();
-        self.mediactl = o.mediactl();
-        self.usb = o.usb();
-        self.askroot = o.askroot();
-        self.docker = o.docker();
-        self.dndwhost = o.dndwhost();
-        self.colorpick = o.colorpick();
-        self.screenshot = o.screenshot();
-        self.noninteractive = o.noninteractive();
-        self.screencast = o.screencast();
-        self.persistent_screencast = o.persistent_screencast();
+        self.permissions.clone_from(&o.permissions);
+        if o.x11_flag && !self.permissions.contains(&Permission::X11) {
+            self.permissions.push(Permission::X11);
+        }
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
@@ -625,7 +601,7 @@ impl Draft {
             })
             .collect();
         let optional = |field| Some(value(field, cx)).filter(|s| !s.is_empty());
-        o.desktop = optional(&self.desktop);
+        o.app_id = optional(&self.app_id);
         o.profile = optional(&self.profile);
         o.chdir = optional(&self.chdir);
         o.timezone = optional(&self.timezone);
@@ -659,29 +635,7 @@ impl Draft {
             }
             o.listen_specs = listen_specs(self.listen_mode, &value(&self.listen_ports, cx));
         }
-        o.x11_flag = self.x11;
-        o.permissions = [
-            (self.camera, Permission::Camera),
-            (self.mediactl, Permission::Mediactl),
-            (self.usb, Permission::Usb),
-            (self.askroot, Permission::Root),
-            (self.docker, Permission::Docker),
-            (self.dndwhost, Permission::Dndwhost),
-            (self.colorpick && !self.screenshot, Permission::Colorpick),
-            (
-                self.screenshot && !self.noninteractive,
-                Permission::Screenshot,
-            ),
-            (self.noninteractive, Permission::ScreenshotNoninteractive),
-            (
-                self.screencast && !self.persistent_screencast,
-                Permission::Screencast,
-            ),
-            (self.persistent_screencast, Permission::ScreencastPersistent),
-        ]
-        .iter()
-        .filter_map(|(on, permission)| on.then_some(*permission))
-        .collect();
+        o.permissions.clone_from(&self.permissions);
         o.root = self.root;
         o.snap = self.snap;
         o.own = self.own.clone();
@@ -923,6 +877,41 @@ fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
 
 fn section(title: &'static str) -> GroupBox {
     GroupBox::new().title(title)
+}
+
+impl Draft {
+    fn grant(
+        &self,
+        permission: Permission,
+        label: &'static str,
+        cx: &mut Context<SandpadUi>,
+    ) -> Checkbox {
+        let id = SharedString::from(permission.name());
+        let explicit = self.permissions.contains(&permission);
+        let source = self
+            .permissions
+            .iter()
+            .find(|p| **p != permission && p.grants(permission));
+        let checkbox = Checkbox::new(id);
+        if let Some(source) = source.filter(|_| !explicit) {
+            return checkbox
+                .checked(true)
+                .disabled(true)
+                .label(format!("{label} (via {})", source.name()));
+        }
+        checkbox
+            .label(label)
+            .checked(explicit)
+            .on_click(cx.listener(move |this, enabled: &bool, _, cx| {
+                if let Some(draft) = this.draft.as_mut() {
+                    draft.permissions.retain(|p| *p != permission);
+                    if *enabled {
+                        draft.permissions.push(permission);
+                    }
+                }
+                cx.notify();
+            }))
+    }
 }
 
 /// A toggle wired to one bool of the draft.
@@ -1210,7 +1199,7 @@ impl Draft {
         let sandbox = section("Sandbox").child(
             v_flex()
                 .gap_3()
-                .child(row("Entry  --desktop", Input::new(&self.desktop)))
+                .child(row("ID  --app-id", Input::new(&self.app_id)))
                 .child(row("Profile  -p", Input::new(&self.profile)))
                 .when(profile, |el| {
                     el.child(hint(
@@ -1368,125 +1357,75 @@ impl Draft {
                 .child(row(
                     "Allow  -a",
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_4()
-                        .child(check("camera", "camera", self.camera, cx, |d, v| {
-                            d.camera = v
-                        }))
-                        .child(check("usb", "USB / HID", self.usb, cx, |d, v| d.usb = v))
-                        .child(check("x11", "X11  -x", self.x11, cx, |d, v| d.x11 = v))
-                        .child(check(
-                            "askroot",
-                            "sudo asks on the host  -a root",
-                            self.askroot,
-                            cx,
-                            |d, v| d.askroot = v,
-                        )),
+                        .child(self.grant(Permission::Camera, "Camera", cx))
+                        .child(self.grant(Permission::Usb, "USB / HID", cx))
+                        .child(self.grant(Permission::X11, "X11  -x", cx))
+                        .child(self.grant(Permission::Root, "sudo asks on the host  -a root", cx)),
                 ))
                 .child(row(
-                    "Desktop",
+                    "Desktop access",
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_4()
-                        .child(check(
-                            "colorpick",
-                            "Pick a color",
-                            self.colorpick,
-                            cx,
-                            |d, v| {
-                                d.colorpick = v;
-                                if !v {
-                                    d.screenshot = false;
-                                    d.noninteractive = false;
-                                }
-                            },
-                        ))
-                        .child(check(
-                            "screenshot",
-                            "Screenshots",
-                            self.screenshot,
-                            cx,
-                            |d, v| {
-                                d.screenshot = v;
-                                if v {
-                                    d.colorpick = true;
-                                } else {
-                                    d.noninteractive = false;
-                                }
-                            },
-                        ))
-                        .child(check(
-                            "noninteractive",
+                        .child(self.grant(Permission::Desktop, "Desktop  -a desktop", cx))
+                        .child(self.grant(Permission::Wayland, "Wayland", cx))
+                        .child(self.grant(Permission::Gpu, "GPU", cx))
+                        .child(self.grant(Permission::Audio, "Audio", cx))
+                        .child(self.grant(Permission::Appearance, "Appearance", cx)),
+                ))
+                .child(row(
+                    "Capture",
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_4()
+                        .child(self.grant(Permission::Colorpick, "Pick a color", cx))
+                        .child(self.grant(Permission::Screenshot, "Screenshots", cx))
+                        .child(self.grant(
+                            Permission::ScreenshotNoninteractive,
                             "Allow non-interactive",
-                            self.noninteractive,
                             cx,
-                            |d, v| {
-                                d.noninteractive = v;
-                                if v {
-                                    d.screenshot = true;
-                                    d.colorpick = true;
-                                }
-                            },
                         )),
                 ))
                 .child(row(
                     "Screen sharing",
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_4()
-                        .child(check(
-                            "screencast",
-                            "Share a screen or window",
-                            self.screencast,
-                            cx,
-                            |d, v| {
-                                d.screencast = v;
-                                if !v {
-                                    d.persistent_screencast = false;
-                                }
-                            },
-                        ))
-                        .child(check(
-                            "persistent-screencast",
+                        .child(self.grant(Permission::Screencast, "Share a screen or window", cx))
+                        .child(self.grant(
+                            Permission::ScreencastPersistent,
                             "Allow restoration across restarts",
-                            self.persistent_screencast,
                             cx,
-                            |d, v| {
-                                d.persistent_screencast = v;
-                                if v {
-                                    d.screencast = true;
-                                }
-                            },
                         )),
                 ))
                 .child(row(
                     "Media controls",
-                    check(
-                        "mediactl",
+                    self.grant(
+                        Permission::Mediactl,
                         "Let the desktop play and pause media  -a mediactl",
-                        self.mediactl,
                         cx,
-                        |d, v| d.mediactl = v,
                     ),
                 ))
                 .child(row(
                     "File drag and drop",
-                    check(
-                        "dndwhost",
+                    self.grant(
+                        Permission::Dndwhost,
                         "Translate shared file paths on Wayland  -a dndwhost",
-                        self.dndwhost,
                         cx,
-                        |d, v| d.dndwhost = v,
                     ),
                 ))
                 .child(row(
                     "Docker",
-                    check(
-                        "docker",
+                    self.grant(
+                        Permission::Docker,
                         "Host Docker API  -a docker  (trusted apps only)",
-                        self.docker,
                         cx,
-                        |d, v| d.docker = v,
                     ),
                 ))
                 .child(row(
@@ -1649,7 +1588,7 @@ impl Draft {
         let preview = section("Result").child(
             v_flex()
                 .gap_3()
-                .children(match exec::desktop_id(launch.opts, &target) {
+                .children(match exec::app_id(launch.opts, &target) {
                     Ok(Some(id)) => Some(hint(format!("Application ID  {id}"), cx)),
                     Ok(None) => None,
                     Err(error) => Some(hint(error.to_string(), cx)),

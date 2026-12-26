@@ -41,7 +41,7 @@ pub enum Application {
 impl Application {
     /// Pass the result of PATH lookup before resolving executable symlinks.
     pub fn from_launch(options: &Cli, invoked: &Path) -> Result<Self, IdentityError> {
-        match options.desktop_id()? {
+        match options.app_id()? {
             Some(id) => Ok(Self::Desktop(id)),
             None => Ok(Self::Invocation(std::path::absolute(invoked)?)),
         }

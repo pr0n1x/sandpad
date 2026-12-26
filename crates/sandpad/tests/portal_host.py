@@ -190,7 +190,7 @@ environment = dict(os.environ, HOME=root + '/home', XDG_RUNTIME_DIR=root + '/run
 
 
 def run(mode, app='original'):
-    args = command + (['--desktop', app + '.desktop'] if app else [])
+    args = command + (['--app-id', app] if app else [])
     subprocess.run(args + ['/usr/bin/python3', '-c', client, limit, mode],
                    env=environment, timeout=timeout * 2, check=True)
 
@@ -267,7 +267,7 @@ try:
     def share(mode, token='', expected=None, persist=1, app='browser', grant='screencast'):
         session_closed.clear()
         before = len(selections)
-        args = [launcher, '-b', root + '/share', '-a', grant, '--desktop', app + '.desktop']
+        args = [launcher, '-b', root + '/share', '-a', grant, '--app-id', app + '.desktop']
         subprocess.run(args + ['/usr/bin/python3', '-c', cast_client, limit, mode, token],
                        env=environment, timeout=timeout * 2, check=True)
         assert selections[before:] == [(persist, expected)], (mode, selections)

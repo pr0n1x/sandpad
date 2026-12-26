@@ -133,7 +133,7 @@ if scenario == 'desktop':
         first = start(*grant)
         send(first, 'register')
         one, = wait(names)
-        joined = start(*grant, '--desktop', 'file:///apps/firefox%2Drunet.desktop')
+        joined = start(*grant, '--app-id', 'file:///apps/firefox%2Drunet.desktop')
         send(joined, 'handoff')
         check_identity(one, 'Sandpad (box)')
         send(first, 'release')
@@ -142,7 +142,7 @@ if scenario == 'desktop':
         two, = wait(names)
         check_identity(two, 'firefox-runet', desktop='firefox-runet')
 
-        separate = start(*grant, '-Z', '-z', 'media', '--desktop', 'firefox-runet.desktop')
+        separate = start(*grant, '-Z', '-z', 'media', '--app-id', 'firefox-runet')
         send(separate, 'register')
         three, = wait(lambda: names() - {two})
         check_identity(three, 'firefox-runet', desktop='firefox-runet')

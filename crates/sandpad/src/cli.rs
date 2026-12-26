@@ -50,7 +50,7 @@ impl CliError {
        sandpad [-b NAME|DIR] --reset-system",
     about = "Run an app inside strict bubblewrap isolation",
     long_about = "Run an app inside strict bubblewrap isolation: own namespaces, no network,
-read-only system, a private home, Wayland/GPU/sound passed through.
+read-only system, a private home and opt-in desktop access.
 Everything the app keeps lives in its box, ~/sandpad/<name>/, laid out
 like the root filesystem:
   home/$USER              bound as $HOME
@@ -63,16 +63,16 @@ See README.md for details.",
     args_override_self = true
 )]
 pub struct Cli {
-    /// Identify the launcher by its desktop entry
+    /// Use an application ID or local desktop entry
     #[arg(
         long,
-        value_name = "FILE",
-        long_help = "Derive the application ID from a local .desktop path or file URI.
-Use --desktop %k in the launcher's Exec line. The ID is used by
+        value_name = "ID|FILE",
+        long_help = "Use an application ID, local .desktop path or file URI.
+Use --app-id %k in the launcher's Exec line. The ID is used by
 screencast, screenshot, colorpick and mediactl. This grants no
 access to the file or the host session bus."
     )]
-    pub desktop: Option<String>,
+    pub app_id: Option<String>,
 
     /// Use NAME from ~/sandpad/profile.toml
     #[arg(short = 'p', long, value_name = "NAME", value_parser = profile_name)]
@@ -276,6 +276,11 @@ repeatable. SPEC is one of
         hide_possible_values = true,
         long_help = "Grant extra access to host resources, comma-separated; repeatable.
 Known permissions:
+  desktop  wayland, gpu, audio and appearance together
+  wayland  host Wayland display
+  gpu      graphics devices under /dev/dri
+  audio    PipeWire and PulseAudio sockets
+  appearance  read-only host toolkit settings, themes and icons
   camera   the webcam(s): /dev/video* and /dev/media*
   usb      USB and HID devices: the whole host /dev, live, and
            udev hot-plug events relayed in
@@ -290,7 +295,7 @@ Known permissions:
   screenshot:noninteractive  also accept non-interactive requests
   screencast  share a screen or window through the desktop portal
   screencast:persistent  allow restoration across sandbox restarts
-  dndwhost  translate file drops between native Wayland apps
+  dndwhost  translate file drops through a Wayland relay
   docker   Docker API proxy with box bind paths. Trusted apps only,
            the daemon can control the host. Automatic for the
            system Docker CLI launched directly."
@@ -361,6 +366,11 @@ pub enum Permission {
     /// sudo/pkexec shims and the root service, asking the host
     Root,
     Docker,
+    Desktop,
+    Wayland,
+    Gpu,
+    Audio,
+    Appearance,
     Dndwhost,
     Mediactl,
     Colorpick,
@@ -370,6 +380,33 @@ pub enum Permission {
     Screencast,
     #[value(name = "screencast:persistent")]
     ScreencastPersistent,
+}
+
+impl Permission {
+    /// The spelling accepted by --allow, also used in the launcher editor.
+    pub fn name(self) -> String {
+        clap::ValueEnum::to_possible_value(&self)
+            .expect("all permissions have a CLI spelling")
+            .get_name()
+            .to_owned()
+    }
+
+    fn implies(self) -> &'static [Self] {
+        use Permission::*;
+        match self {
+            Desktop => &[Wayland, Gpu, Audio, Appearance],
+            Dndwhost => &[Wayland],
+            ScreenshotNoninteractive => &[Screenshot],
+            Screenshot => &[Colorpick],
+            ScreencastPersistent => &[Screencast],
+            _ => &[],
+        }
+    }
+
+    /// Whether this selection grants the requested access directly or transitively.
+    pub fn grants(self, requested: Self) -> bool {
+        self == requested || self.implies().iter().any(|grant| grant.grants(requested))
+    }
 }
 
 /// One -l: `auto` and `none` replace what came before, port specs add up.
@@ -430,7 +467,10 @@ pub fn valid_desktop_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
 }
 
-fn desktop_id_from_location(location: &str) -> Option<String> {
+fn application_id(location: &str) -> Option<String> {
+    if !location.ends_with(".desktop") && valid_desktop_id(location) {
+        return Some(location.to_owned());
+    }
     let name = location.rsplit('/').next()?;
     let name = match location.split_once(':') {
         Some((scheme, path)) if scheme.eq_ignore_ascii_case("file") => {
@@ -554,7 +594,7 @@ impl Cli {
         for (name, value) in defaults.env {
             self.env.entry(name).or_insert(value);
         }
-        self.desktop = self.desktop.take().or(defaults.desktop);
+        self.app_id = self.app_id.take().or(defaults.app_id);
         self.box_ = self.box_.take().or(defaults.box_);
         self.zygote = self.zygote.take().or(defaults.zygote);
         self.chdir = self.chdir.take().or(defaults.chdir);
@@ -713,14 +753,14 @@ impl Cli {
 
     /// Resolve after profile selection and desktop field expansion. The
     /// entry's own filename identifies the launcher even for a symlink.
-    pub fn desktop_id(&self) -> Result<Option<String>, CliError> {
-        self.desktop
+    pub fn app_id(&self) -> Result<Option<String>, CliError> {
+        self.app_id
             .as_deref()
             .map(|location| {
-                desktop_id_from_location(location).ok_or_else(|| {
+                application_id(location).ok_or_else(|| {
                     CliError::Arguments(Cli::command().error(
                         ErrorKind::ValueValidation,
-                        "--desktop expects a local .desktop path or file URI",
+                        "--app-id expects an application ID, local .desktop path or file URI",
                     ))
                 })
             })
@@ -794,13 +834,18 @@ impl Cli {
         listen
     }
 
-    fn permits(&self, permission: Permission) -> bool {
-        self.permissions.contains(&permission)
+    /// Effective access after applying permission implications and the X11 shortcut.
+    pub fn permits(&self, permission: Permission) -> bool {
+        (permission == Permission::X11 && self.x11_flag)
+            || self
+                .permissions
+                .iter()
+                .any(|grant| grant.grants(permission))
     }
 
     /// -x or -a x11
     pub fn x11(&self) -> bool {
-        self.x11_flag || self.permits(Permission::X11)
+        self.permits(Permission::X11)
     }
 
     pub fn camera(&self) -> bool {
@@ -808,11 +853,11 @@ impl Cli {
     }
 
     pub fn colorpick(&self) -> bool {
-        self.permits(Permission::Colorpick) || self.screenshot()
+        self.permits(Permission::Colorpick)
     }
 
     pub fn screenshot(&self) -> bool {
-        self.permits(Permission::Screenshot) || self.noninteractive()
+        self.permits(Permission::Screenshot)
     }
 
     pub fn noninteractive(&self) -> bool {
@@ -820,7 +865,7 @@ impl Cli {
     }
 
     pub fn screencast(&self) -> bool {
-        self.permits(Permission::Screencast) || self.persistent_screencast()
+        self.permits(Permission::Screencast)
     }
 
     pub fn persistent_screencast(&self) -> bool {
@@ -879,6 +924,14 @@ impl Cli {
     /// Grants other than X11, which has a dedicated CLI switch.
     pub(crate) fn grants(&self) -> Vec<&'static str> {
         [
+            (self.permissions.contains(&Permission::Desktop), "desktop"),
+            (self.permissions.contains(&Permission::Wayland), "wayland"),
+            (self.permissions.contains(&Permission::Gpu), "gpu"),
+            (self.permissions.contains(&Permission::Audio), "audio"),
+            (
+                self.permissions.contains(&Permission::Appearance),
+                "appearance",
+            ),
             (self.camera(), "camera"),
             (self.usb(), "usb"),
             (self.askroot(), "root"),
@@ -905,8 +958,8 @@ impl Cli {
                 args.extend([flag.into(), value.into()]);
             }
         };
-        if let Some(file) = &self.desktop {
-            pair(&mut a, "--desktop", file);
+        if let Some(id) = &self.app_id {
+            pair(&mut a, "--app-id", id);
         }
         if let Some(name) = &self.profile {
             pair(&mut a, "-p", name);
@@ -1153,25 +1206,28 @@ mod tests {
     }
 
     #[test]
-    fn desktop_identity_uses_the_launcher_filename() {
+    fn application_identity_accepts_ids_and_local_desktop_entries() {
         for location in [
+            "org.mozilla.firefox.runet",
             "org.mozilla.firefox.runet.desktop",
             "/My Apps/org.mozilla.firefox.runet.desktop",
             "file:///My%20Apps/org.mozilla.%66irefox.runet.desktop",
             "file://localhost/apps/org.mozilla.firefox.runet.desktop",
         ] {
-            let opts = parse_ok(&["--desktop", location, "firefox", "--desktop", "app"]);
+            let opts = parse_ok(&["--app-id", location, "firefox", "--app-id", "app"]);
             assert_eq!(
-                opts.desktop_id().unwrap().as_deref(),
+                opts.app_id().unwrap().as_deref(),
                 Some("org.mozilla.firefox.runet")
             );
-            assert_eq!(opts.cmd, ["firefox", "--desktop", "app"]);
-            assert_eq!(opts.to_args(), ["--desktop", location]);
+            assert_eq!(opts.cmd, ["firefox", "--app-id", "app"]);
+            assert_eq!(opts.to_args(), ["--app-id", location]);
         }
         for invalid in [
             "",
             "%k",
             ".desktop",
+            "/path/to/app",
+            "file:///apps/app",
             "foo.desktop/",
             "file://remote/a.desktop",
             "https://example.org/a.desktop",
@@ -1179,8 +1235,8 @@ mod tests {
             "file:///a.desktop?query=b.desktop",
             "/apps/%66oo.desktop",
         ] {
-            let opts = parse_ok(&["--desktop", invalid, "app"]);
-            assert!(opts.desktop_id().is_err(), "{invalid}");
+            let opts = parse_ok(&["--app-id", invalid, "app"]);
+            assert!(opts.app_id().is_err(), "{invalid}");
         }
     }
 
@@ -1486,6 +1542,17 @@ mod tests {
         bad.profile = None;
         bad.inherit(Cli::default());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn desktop_permissions_do_not_enable_unrelated_grants() {
+        let desktop = parse_ok(&["-a", "desktop", "app"]);
+        assert!(!desktop.portal() && !desktop.mediactl() && !desktop.dndwhost());
+        assert!(!desktop.x11() && !desktop.camera() && !desktop.usb());
+        let relay = parse_ok(&["-a", "dndwhost", "app"]);
+        assert!(relay.permits(super::Permission::Wayland));
+        assert!(!relay.permits(super::Permission::Audio) && !relay.permits(super::Permission::Gpu));
+        assert_eq!(relay.to_args(), ["-a=dndwhost"]);
     }
 
     #[test]

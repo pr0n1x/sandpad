@@ -6,6 +6,10 @@ no network, and a private home directory — without giving the app access to
 the real `$HOME`. Useful for apps installed system-wide (e.g. from a `.deb`)
 that you don't fully trust.
 
+Use `sandpad -n -a desktop firefox` for a browser with network access and
+desktop integration. For a command-line tool, `sandpad -i sh` starts a shell
+with neither network nor desktop grants.
+
 The project lives at <https://github.com/pr0n1x/sandpad>.
 
 How it works inside — the processes, namespaces, locks and source layout —
@@ -94,17 +98,21 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   `/etc/ssh/ssh_config.d` are therefore shown as copies owned by you, same
   contents and mode, made in memory when the sandbox starts; `--own PATH`
   does the same for other files.
-- **Wayland GUI, GPU and sound**: the Wayland socket, `/dev/dri` and
-  PipeWire/PulseAudio sockets are passed through. The host's D-Bus session
+- **Desktop access is opt-in.** Use `-a desktop` for Wayland, GPU, sound and
+  host appearance settings together, or select only the permissions you need.
+  Sandpad leaves out these mounts by default and clears the corresponding
+  display and audio connection variables. Explicit `-e` values still apply.
+  Explicit binds can expose these resources. `-a usb` exposes the host
+  device tree, including graphics and sound devices.
+- **Private session bus.** The host's D-Bus session
   bus stays private to the host. Each sandbox has its own session bus
   at `$XDG_RUNTIME_DIR/bus`. Apps in the same sandbox can find each other
   there. For example, Firefox uses the bus to ask its running instance
   for a new window. With a capture grant Sandpad also serves a filtered
   desktop portal on this bus. With `-a mediactl`, the desktop can play
   and pause sandbox players.
-  The webcam is not either, unless granted with `-a camera`, nor are USB
-  and HID devices without `-a usb`.
-- **System appearance**: the host's theme configs (`~/.config/kdeglobals`,
+- **System appearance.** With `-a appearance` or `-a desktop`, the host's
+  theme configs (`~/.config/kdeglobals`,
   GTK `settings.ini`, `qt5ct`/`qt6ct`, `~/.themes`, `~/.icons`, and the
   dconf database `~/.config/dconf/user`) are bound read-only into the box
   home, so Qt/GTK apps follow the host dark/light theme. The dconf db
@@ -114,7 +122,7 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   won't pick it up because the sandbox has no Settings portal.
 - **No terminal control** by default (`--new-session`).
 - **Snap binaries** (app path under `/snap`, e.g.
-  `` sandbox "$(realpath /snap/firefox/current/usr/lib/firefox/firefox)" ``):
+  `` sandpad -a desktop "$(realpath /snap/firefox/current/usr/lib/firefox/firefox)" ``):
   the binary runs without snapd, with `/snap` bound read-only. For these
   `sandpad` passes bwrap `--disable-userns`, which forbids the app to create
   user namespaces, for this reason: Ubuntu strips every capability from a
@@ -132,8 +140,8 @@ build dependencies, source-only builds and Launchpad PPA uploads.
   All of this is what `--snap` stands for, and an app under `/snap` turns
   it on by itself. It shapes the sandbox, so it counts when runs join (see
   below): to run another program next to a snap, a shell say, give that
-  run `--snap` too — `sandpad -z ff -n --snap sh` joins
-  `sandpad -z ff -n /snap/firefox/current/usr/lib/firefox/firefox`, and
+  run `--snap` too — `sandpad -z ff -n -a desktop --snap sh` joins
+  `sandpad -z ff -n -a desktop /snap/firefox/current/usr/lib/firefox/firefox`, and
   either of them may be the one that starts the sandbox. Without the
   option the shell's sandbox is a different one, and under the same `-z`
   name the run is refused, with `--snap` listed as the difference.
@@ -141,7 +149,7 @@ build dependencies, source-only builds and Launchpad PPA uploads.
 ## Usage
 
 ```sh
-sandpad [--desktop FILE] [-p|--profile NAME] [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-a|--allow LIST]... [--root] [--snap] /usr/bin/someapp [args...]
+sandpad [--app-id ID|FILE] [-p|--profile NAME] [-e|--env NAME=VALUE]... [--machine-id ID|random] [-i|--interactive] [-s|--separate] [-z|--zygote ID] [-Z|--daemon] [-d|--detach] [-w|--bind DIR]... [-W|--workdir DIR]... [-r|--ro-bind DIR]... [-c|--chdir DIR] [-b|--box NAME|DIR] [-n|--net[=IFACE]]... [-6|--ipv6] [--timezone|--tz ZONE] [--ip-route GATEWAY] [--ip6-route GATEWAY] [--dns inherit|none|ADDR,...] [--no-map-gw] [-l|--listen SPEC]... [-x|--x11] [-a|--allow LIST]... [--root] [--snap] /usr/bin/someapp [args...]
 sandpad [OPTIONS] --save-profile NAME
 sandpad [-b NAME|DIR] --reset-system
 ```
@@ -170,15 +178,17 @@ for `-p NAME` and `--save-profile NAME`.
   Keep secrets out of these options. Values can appear in process arguments,
   shell history, desktop entries, profile previews and saved profiles.
 
-- `--desktop FILE` — identify the launcher by the filename of a local
-  desktop entry. In a desktop entry, use `%k` as a separate argument.
+- `--app-id ID|FILE` — use an application ID directly, as in
+  `--app-id org.mozilla.firefox`, or derive it from a local desktop entry.
+  In a desktop entry, use `%k` as a separate argument.
 
   ```ini
-  Exec=sandpad --desktop %k -p browser firefox %U
+  Exec=sandpad --app-id %k -p browser firefox %U
   ```
 
   The desktop expands `%k` to the entry's path or URI. In a shell or a
-  profile, supply a path or local `file:` URI directly. For example,
+  profile, supply an ID, filename, path or local `file:` URI. Sandpad
+  removes one final `.desktop` suffix from the filename. For example,
   `org.mozilla.firefox.sandpad.browser.desktop` gives the application ID
   `org.mozilla.firefox.sandpad.browser`. The ID accepts ASCII letters, digits,
   `_`, `+`, `-` and `.` and cannot begin with `-` or `.`.
@@ -210,8 +220,8 @@ for `-p NAME` and `--save-profile NAME`.
   that shape it (see below); a `-s` run neither joins one nor is joined by
   later runs.
 - `-z ID`, `--zygote ID` — the sandbox named ID: joined if it is running,
-  started under that name otherwise: `sandpad -z ff -b work -n firefox`,
-  then `sandpad -z ff -b work -n sh` for a shell next to it. The name stands
+  started under that name otherwise: `sandpad -z ff -b work -n -a desktop firefox`,
+  then `sandpad -z ff -b work -n -a desktop sh` for a shell next to it. The name stands
   for one set of options: a run with the same ID but other options that
   shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-a`, `--own`,
   `--root`, `--snap`, `--timezone`, `--dns`, `--ip-route`, `--ip6-route`,
@@ -233,7 +243,7 @@ for `-p NAME` and `--save-profile NAME`.
   `$XDG_RUNTIME_DIR/sandpad/<entry>.log`, and is shown by the first run
   if the sandbox fails to start. Counts among the options that have to
   match for a join, so give it to every run of the group:
-  `sandpad -Z -z web -n firefox` and `sandpad -Z -z web -n chromium`.
+  `sandpad -Z -z web -n -a desktop firefox` and `sandpad -Z -z web -n -a desktop chromium`.
   With `-s` nobody can join, and the option changes nothing.
 - `-d`, `--detach` — start the app in the sandbox and return at once, with
   status 0 once it is running (127 if it couldn't be started). The app is
@@ -244,7 +254,7 @@ for `-p NAME` and `--save-profile NAME`.
   that is running (the run joins it), or with `-Z` one started for it; a
   run that would have to be the sandbox itself is refused. In a `-Z`
   sandbox the app counts as a run for as long as it lives, so it keeps the
-  sandbox up by itself: `sandpad -Z -z web -n -d firefox` starts a
+  sandbox up by itself: `sandpad -Z -z web -n -a desktop -d firefox` starts a
   browser and returns. What it leaves running when it exits doesn't. In a
   sandbox without `-Z` it ends with the sandbox's first app like any
   joined command. Not with `-i`.
@@ -380,6 +390,20 @@ for `-p NAME` and `--save-profile NAME`.
   resources. You can list grants together (`-a=usb,camera`) or repeat the
   option (`-a=usb -a=camera` or `--allow usb --allow camera`). Sandpad
   rejects unknown names.
+  - `desktop` — grant `wayland,gpu,audio,appearance` together. X11, camera,
+    media controls, file drag translation and capture each need their own
+    permission. The editor shows which grant supplies implied access.
+    Sandbox matching uses effective access, so the bundle and its four
+    members are equivalent. Apply the same grants to every desktop action.
+  - `wayland` — pass through the host Wayland socket selected by
+    `WAYLAND_DISPLAY` (default `wayland-0`). With `dndwhost` the relay
+    provides the display. The selected display must match for joins.
+  - `gpu` — bind `/dev/dri` for graphics or compute.
+  - `audio` — mount the available `pipewire-0` and `pulse` endpoints from
+    the host runtime directory. This exposes the host services, including
+    recording where permitted by host policy.
+  - `appearance` — mount the host theme and toolkit settings listed above
+    read-only, including the user dconf database.
   - `camera` — the webcam(s): every `/dev/video*` (V4L2) and `/dev/media*`
     node is bound into the sandbox's otherwise minimal `/dev`. Without the
     D-Bus session bus there is no camera portal, so apps must use V4L2
@@ -420,7 +444,7 @@ for `-p NAME` and `--save-profile NAME`.
     or requests to open a URI.
 
     The player's MPRIS `Identity` and `DesktopEntry` use the desktop ID
-    of the launch that started it. For example, `--desktop %k` in
+    of the launch that started it. For example, `--app-id %k` in
     `firefox-sandboxed.desktop` sets both to `firefox-sandboxed`. Opening
     another window in a running player keeps its original identity.
 
@@ -434,14 +458,14 @@ for `-p NAME` and `--save-profile NAME`.
     use the following command.
 
     ```sh
-    sandpad -b browser -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox
+    sandpad -b browser -n -a desktop,camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox
     ```
 
-    To identify the player in a desktop launcher, include `--desktop %k`
+    To identify the player in a desktop launcher, include `--app-id %k`
     and the grant in the main entry and each desktop action. For example,
 
     ```ini
-    Exec=sandpad --desktop %k -b browser -n -a camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox %u
+    Exec=sandpad --app-id %k -b browser -n -a desktop,camera,mediactl /snap/firefox/current/usr/lib/firefox/firefox %u
     ```
 
     Keep the launcher's other options. Close that sandbox's
@@ -491,7 +515,7 @@ for `-p NAME` and `--save-profile NAME`.
     tab can bypass the desktop picker.
 
     ```sh
-    sandpad -b portal-test -n -a screencast google-chrome --ozone-platform=wayland \
+    sandpad -b portal-test -n -a desktop,screencast google-chrome --ozone-platform=wayland \
       https://webrtc.github.io/samples/src/content/getusermedia/getdisplaymedia/
     ```
 
@@ -500,7 +524,7 @@ for `-p NAME` and `--save-profile NAME`.
     without `-a screencast`.
 
     An app can reuse an approval only within the same running sandbox
-    and host portal connection. Sandpad matches the `--desktop` ID or,
+    and host portal connection. Sandpad matches the `--app-id` ID or,
     if omitted, the absolute launch path with symlinks preserved. A
     replacement token supersedes the one used. An unknown token leads
     to a fresh selection request.
@@ -667,7 +691,7 @@ for `-p NAME` and `--save-profile NAME`.
 ## Wayland file drops
 
 Use `-a dndwhost` to translate file paths during drags between native Wayland
-apps. For example, start a file manager with a shared directory in each box.
+apps. This implies `wayland` through the relay. For example, start a file manager with a shared directory in each box.
 
 ```sh
 sandpad -b a -a dndwhost -w "$HOME/Shared" dolphin "$HOME/Shared" &
@@ -676,7 +700,7 @@ sandpad -b b -a dndwhost -w "$HOME/Shared" dolphin "$HOME/Shared" &
 
 The same grant works in a profile (`allow = ["dndwhost"]`) and in the
 launcher editor. Enable it in both boxes for cross-box translation. With
-the grant omitted, the app uses the host Wayland socket directly. Drags
+`-a wayland` alone, the app uses the host Wayland socket directly. Drags
 can already work that way when the same path refers to the same file.
 
 - A host app receives the backing path of a file dragged from a private box
@@ -809,6 +833,11 @@ box = "work"
 timezone = "UTC"
 env = { MODE = "review", LANG = "C.UTF-8" }
 
+[browser]
+app-id = "org.mozilla.firefox"
+network = true
+allow = ["desktop"]
+
 [devices]
 allow = ["camera", "usb"]
 ro-bind = "/opt/shared files"
@@ -895,12 +924,12 @@ with `-r`.
 - `bubblewrap` (`apt install bubblewrap`)
 - `-a mediactl` needs `dbus-daemon` and a desktop controller that
   supports MPRIS. It works independently of desktop capture grants.
-- Using `--desktop` with `-a mediactl` or using a desktop capture grant
+- Using `--app-id` with `-a mediactl` or using a desktop capture grant
   needs a systemd user manager, `systemd-run` with `--expand-environment=no`
   and unified cgroups. Joins with launch registration need `SO_PEERPIDFD`.
   Identifying players and capture clients needs `dbus-daemon` with `ProcessFD` support.
 - For capture, the desktop portal must support the requested method. Explicit
-  `--desktop` IDs for capture also need the portal Registry interface. Screenshot
+  `--app-id` IDs for capture also need the portal Registry interface. Screenshot
   copies need a filesystem supporting `O_TMPFILE` and hard links.
   Screen sharing needs a ScreenCast portal backend and PipeWire.
 - `passt` (`apt install passt`) — only for `-n`/`--net`. No AppArmor setup

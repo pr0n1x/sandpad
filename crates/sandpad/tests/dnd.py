@@ -257,7 +257,7 @@ with socket.socket(socket.AF_UNIX) as listener:
     listener.bind(str(display))
     listener.listen()
     stat = ["stat", "-Lc", "%i", display]
-    direct = launch(base, *stat)
+    direct = launch(base, "-a", "wayland", *stat)
     assert direct.returncode == 0, direct.stderr
     assert int(direct.stdout) == display.stat().st_ino
     owner = subprocess.Popen([*granted, "/usr/bin/python3", "-c", program,

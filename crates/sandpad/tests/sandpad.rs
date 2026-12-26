@@ -3,7 +3,7 @@
 //! runtime dir, so nothing touches the user's own boxes. Each test checks
 //! what the app sees from inside (via `sh -c`) against what lands in the
 //! box on disk. Tests whose host prerequisites are missing (user
-//! namespaces, `/dev/dri`, pasta, fuse-overlayfs) skip themselves with a
+//! namespaces, pasta, fuse-overlayfs) skip themselves with a
 //! note on stderr instead of failing.
 
 use std::fs;
@@ -178,22 +178,12 @@ fn have(tool: &str) -> bool {
         .is_ok()
 }
 
-/// Can bwrap build the sandbox here? Needs unprivileged user namespaces and
-/// the GPU node the binary always binds.
+/// Check that bwrap can create unprivileged namespaces on this host.
 fn bwrap_works() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         Command::new("bwrap")
-            .args([
-                "--unshare-all",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev-bind",
-                "/dev/dri",
-                "/dev/dri",
-                "/bin/true",
-            ])
+            .args(["--unshare-all", "--ro-bind", "/", "/", "/bin/true"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -280,8 +270,8 @@ fn system_is_read_only_offline_and_renamed() {
          test -e /var && echo var || echo no-var; \
          ls -A /tmp | wc -l; \
          echo \"${DBUS_SESSION_BUS_ADDRESS-unset}\"; \
-         echo \"$WAYLAND_DISPLAY\"; stat -c %a \"$XDG_RUNTIME_DIR\"; \
-         test -e \"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY\" && echo socket",
+         echo \"${WAYLAND_DISPLAY-unset}\"; stat -c %a \"$XDG_RUNTIME_DIR\"; \
+         test ! -e \"$XDG_RUNTIME_DIR/wayland-0\" && echo private",
     );
     let bus = if have("dbus-daemon") {
         format!("unix:path={}/bus", s.dir.join("run").display())
@@ -298,9 +288,9 @@ fn system_is_read_only_offline_and_renamed() {
             "no-var", // only a box with a system layer has /var
             "0",      // a fresh tmpfs
             &bus,     // the sandbox's own session bus, not the host's
-            "wayland-0",
+            "unset",
             "700",
-            "socket",
+            "private",
         ]
     );
 }
@@ -328,11 +318,11 @@ fn the_session_bus_is_private_and_works() {
     assert_eq!(lines(&o), ["bus", "1"]);
     let mut a = hold(
         &s,
-        &["-z", "shared", "--desktop", "firefox-runet.desktop"],
+        &["-z", "shared", "--app-id", "firefox-runet.desktop"],
         &format!("{id} > /tmp/id; echo ready; exec sleep 30"),
     );
     let o = s.sh(
-        &["-z", "shared", "--desktop", "firefox-links.desktop"],
+        &["-z", "shared", "--app-id", "firefox-links"],
         &format!("[ \"$({id})\" = \"$(cat /tmp/id)\" ] && echo same || echo other"),
     );
     assert_eq!(lines(&o), ["same"], "a joined run is on the sandbox's bus");
@@ -942,6 +932,75 @@ fn hold(s: &Scratch, opts: &[&str], script: &str) -> Child {
 }
 
 #[test]
+fn desktop_grants_expose_only_the_requested_resources() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("desktop-grants");
+    fs::create_dir(s.home().join(".config")).unwrap();
+    fs::write(s.home().join(".config/kdeglobals"), "host").unwrap();
+    fs::write(s.dir.join("run/pipewire-0"), "").unwrap();
+    fs::create_dir(s.dir.join("run/pulse")).unwrap();
+    let probe = r#"
+        if test -e "$XDG_RUNTIME_DIR/wayland-0"; then echo "$WAYLAND_DISPLAY"; fi
+        if test -e /dev/dri; then echo gpu; fi
+        if test -e "$XDG_RUNTIME_DIR/pipewire-0"; then echo pipewire; fi
+        if test -d "$XDG_RUNTIME_DIR/pulse"; then echo pulse; fi
+        if grep -qs host "$HOME/.config/kdeglobals"; then echo appearance; fi
+    "#;
+    assert!(lines(&s.sh(&["--app-id", "org.example.App"], probe)).is_empty());
+    assert_eq!(lines(&s.sh(&["-a", "wayland"], probe)), ["wayland-0"]);
+    assert_eq!(lines(&s.sh(&["-a", "appearance"], probe)), ["appearance"]);
+    fs::remove_file(s.dir.join("run/wayland-0")).unwrap();
+    let offline = s
+        .sandpad()
+        .env("DISPLAY", ":42")
+        .env("WAYLAND_SOCKET", "42")
+        .env("PULSE_SERVER", "host")
+        .env("PIPEWIRE_REMOTE", "host")
+        .arg("-b")
+        .arg(s.box_dir())
+        .args([
+            "sh",
+            "-c",
+            "test -z \"$DISPLAY$WAYLAND_DISPLAY$WAYLAND_SOCKET$PULSE_SERVER$PIPEWIRE_REMOTE\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{}", stderr(&offline));
+    fs::create_dir(s.home().join("sandpad")).unwrap();
+    fs::write(
+        s.home().join("sandpad/profile.toml"),
+        "[browser]\nallow = ['desktop']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        lines(&s.sh(&["-p", "browser", "-a", "audio"], probe)),
+        ["pipewire", "pulse"]
+    );
+}
+
+#[test]
+fn desktop_bundle_matches_its_members_and_rejects_narrower_joins() {
+    require!(
+        bwrap_works() && Path::new("/dev/dri").exists(),
+        "bubblewrap or GPU unavailable"
+    );
+    let s = Scratch::new("desktop-join");
+    let mut running = hold(
+        &s,
+        &["-z", "app", "-a", "desktop"],
+        "touch /tmp/shared; echo ready; exec sleep 30",
+    );
+    let joined = s.sh(&["-z", "app", "-a", "audio,wayland,appearance,gpu"],
+        "test -e /tmp/shared && test -e /dev/dri && test -e \"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY\" && echo joined");
+    let denied = s.sh(&["-z", "app"], "echo unexpected");
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert_eq!(lines(&joined), ["joined"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(stderr(&denied).contains("not joining"));
+}
+
+#[test]
 fn a_run_like_a_running_sandbox_joins_it() {
     require!(bwrap_works(), "bwrap can't create a sandbox here");
     let s = Scratch::new("join");
@@ -949,7 +1008,7 @@ fn a_run_like_a_running_sandbox_joins_it() {
     let entry = s.path("home/org.mozilla.firefox.runet.desktop");
     fs::write(&entry, "[Desktop Entry]\nName=Firefox\n").unwrap();
     let desktop = s.sh(
-        &["--desktop", &entry],
+        &["--app-id", &entry],
         "test -e /tmp/from-a && test ! -e \"$HOME/org.mozilla.firefox.runet.desktop\" && echo shared",
     );
     assert_eq!(lines(&desktop), ["shared"]);
@@ -966,7 +1025,7 @@ fn a_run_like_a_running_sandbox_joins_it() {
             "sh",
             "-c",
             "pwd; test -e /tmp/from-a && echo shared || echo own; cat /proc/sys/kernel/hostname; \
-             id -u; echo ${SESSION_MANAGER:-unset} $WAYLAND_DISPLAY; \
+             id -u; echo ${SESSION_MANAGER:-unset} ${WAYLAND_DISPLAY-unset}; \
              test \"$DBUS_SESSION_BUS_ADDRESS\" = \"unix:path=$XDG_RUNTIME_DIR/bus\" && echo own-bus; \
              cat /proc/[0-9]*/comm | grep -c '^sleep$'; grep '^CapEff' /proc/self/status; \
              grep '^NoNewPrivs' /proc/self/status",
@@ -980,7 +1039,7 @@ fn a_run_like_a_running_sandbox_joins_it() {
             "shared",
             "sandpad",
             &uid(),
-            "unset wayland-0",
+            "unset unset",
             "own-bus",
             "1",
             "CapEff:\t0000000000000000",
@@ -2291,25 +2350,25 @@ fn save_profile(s: &Scratch, args: &[&str], reply: &str) -> Output {
 }
 
 #[test]
-fn desktop_location_is_checked_after_profile_overrides() {
+fn app_id_is_checked_after_profile_overrides() {
     let s = Scratch::new("desktop-profile");
     let file = s.home().join("sandpad/profile.toml");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, "[work]\ndesktop = 'bad'\n").unwrap();
+    fs::write(&file, "[work]\napp-id = 'bad/id'\n").unwrap();
     let bad = s.sh(&["-p", "work"], "exit 0");
     assert_eq!(bad.status.code(), Some(2));
-    assert!(stderr(&bad).contains("--desktop"));
+    assert!(stderr(&bad).contains("--app-id"));
     assert!(!s.box_dir().exists());
     let entry = "file:///My%20Apps/org.mozilla.firefox.runet.desktop";
     let saved = save_profile(
         &s,
-        &["--desktop", entry, "-p", "work", "--save-profile", "copy"],
+        &["--app-id", entry, "-p", "work", "--save-profile", "copy"],
         "yes\n",
     );
     assert!(saved.status.success(), "{}", stderr(&saved));
     assert!(fs::read_to_string(file)
         .unwrap()
-        .contains(&format!("desktop = \"{entry}\"")));
+        .contains(&format!("app-id = \"{entry}\"")));
 }
 
 #[test]
@@ -2905,7 +2964,7 @@ fn portal_identity_survives_joins_detach_and_reparenting() {
         let start = |launches: &mut Launches, name: &str, mode: &str| {
             let mut args = Vec::new();
             if mode != "orphan" {
-                args.extend(["--desktop".to_owned(), format!("{name}.desktop")]);
+                args.extend(["--app-id".to_owned(), format!("{name}.desktop")]);
             }
             args.push("/usr/bin/python3".to_owned());
             let options = sandpad::cli::parse(args.clone()).unwrap();

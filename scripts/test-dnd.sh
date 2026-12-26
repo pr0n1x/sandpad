@@ -45,7 +45,7 @@ if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
     usage
     exit 0
 fi
-grant=()
+grant=(-a wayland)
 if [[ $# -gt 0 && $1 == --dndwhost ]]; then
     grant=(-a dndwhost)
     shift
