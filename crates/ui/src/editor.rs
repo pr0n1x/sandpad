@@ -4,6 +4,7 @@
 //! bottom is recomputed from the fields on every render, so what is shown
 //! is what would be written.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -164,6 +165,7 @@ pub struct Draft {
     pub via: Vec<Choice>,
     pub ipv6: bool,
     pub timezone: Entity<InputState>,
+    pub machine_id: Entity<InputState>,
     pub ip_route: Entity<InputState>,
     pub ip6_route: Entity<InputState>,
     pub dns: Entity<InputState>,
@@ -189,6 +191,8 @@ pub struct Draft {
     pub snap: bool,
     /// --own paths: no field of their own yet, kept as the launcher has them
     pub own: Vec<String>,
+    /// -e overrides inside the box are separate from the launcher's env prefix.
+    command_env: BTreeMap<String, String>,
     pub joining: Joining,
     pub separate: bool,
     pub zygote: Entity<InputState>,
@@ -397,6 +401,7 @@ impl Draft {
             via: Vec::new(),
             ipv6: false,
             timezone: input(window, cx, "host time zone, or e.g. Asia/Tokyo", ""),
+            machine_id: input(window, cx, "32 hex digits or random", ""),
             ip_route: input(window, cx, "inherited, or an IPv4 gateway", ""),
             ip6_route: input(window, cx, "inherited, or an IPv6 gateway", ""),
             dns: input(
@@ -424,6 +429,7 @@ impl Draft {
             root: false,
             snap: false,
             own: Vec::new(),
+            command_env: BTreeMap::new(),
             joining: Joining::Attached,
             separate: false,
             zygote: input(window, cx, "sandbox id", ""),
@@ -490,6 +496,7 @@ impl Draft {
             (self.desktop.clone(), &o.desktop),
             (self.profile.clone(), &o.profile),
             (self.timezone.clone(), &o.timezone),
+            (self.machine_id.clone(), &o.machine_id),
             (self.ip_route.clone(), &o.ip_route),
             (self.ip6_route.clone(), &o.ip6_route),
             (self.dns.clone(), &o.dns),
@@ -515,6 +522,7 @@ impl Draft {
         self.root = o.root;
         self.snap = o.snap;
         self.own = o.own.clone();
+        self.command_env = o.env.clone();
         self.binds = o
             .bind_args
             .iter()
@@ -621,6 +629,7 @@ impl Draft {
         o.profile = optional(&self.profile);
         o.chdir = optional(&self.chdir);
         o.timezone = optional(&self.timezone);
+        o.machine_id = optional(&self.machine_id);
         if self.net {
             // the interfaces as sandpad reads them: the first is the one
             // traffic leaves through, a bare -n is the empty one; without a
@@ -676,6 +685,7 @@ impl Draft {
         o.root = self.root;
         o.snap = self.snap;
         o.own = self.own.clone();
+        o.env = self.command_env.clone();
         o
     }
 
@@ -1234,6 +1244,7 @@ impl Draft {
                         }),
                 ))
                 .child(row("Time zone", Input::new(&self.timezone)))
+                .child(row("Machine ID", Input::new(&self.machine_id)))
                 .child(row(
                     "Network",
                     h_flex()

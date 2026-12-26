@@ -4,6 +4,7 @@
 use crate::util::{absolute, realpath_e, realpath_m};
 use clap::{error::ErrorKind, CommandFactory, FromArgMatches, Parser};
 use percent_encoding::percent_decode_str;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -80,6 +81,23 @@ access to the file or the host session bus."
     /// Confirm and save these options, then exit
     #[arg(long, value_name = "NAME", value_parser = profile_name, conflicts_with = "reset")]
     pub save_profile: Option<String>,
+
+    /// Set an app variable, repeatable
+    #[arg(
+        short = 'e',
+        long = "env",
+        value_name = "NAME=VALUE",
+        value_parser = assignment,
+        long_help = "Set a variable for the app. Repeat for more variables.
+The last value for each name wins, including over a profile.
+Use NAME= for an empty value. Arguments and saved settings
+can expose values, so keep secrets out of them."
+    )]
+    assignments: Vec<(String, String)>,
+
+    /// Effective command environment overrides, independent of sandbox identity.
+    #[arg(skip)]
+    pub env: BTreeMap<String, String>,
 
     /// Keep the terminal session, for job control
     #[arg(
@@ -194,6 +212,16 @@ takes the next argument."
     /// Time zone, e.g. Europe/Berlin
     #[arg(long, visible_alias = "tz", value_name = "ZONE")]
     pub timezone: Option<String>,
+
+    /// Private machine ID, or random per sandbox
+    #[arg(
+        long,
+        value_name = "ID",
+        long_help = "Set the sandbox machine ID to 32 hexadecimal digits (not all
+zero) or 'random' for a fresh ID per sandbox. Joined commands
+see the same ID. Omit to keep the system files as they are."
+    )]
+    pub machine_id: Option<String>,
 
     /// IPv4 default gateway on the first -n=IFACE
     #[arg(long, value_name = "GATEWAY")]
@@ -425,6 +453,22 @@ fn desktop_id_from_location(location: &str) -> Option<String> {
     valid_desktop_id(id).then(|| id.to_owned())
 }
 
+fn assignment(text: &str) -> Result<(String, String), &'static str> {
+    let (name, value) = text.split_once('=').ok_or("expected NAME=VALUE")?;
+    let mut bytes = name.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("expected a variable name matching [A-Za-z_][A-Za-z0-9_]*");
+    }
+    if value.contains('\0') {
+        return Err("environment values cannot contain NUL");
+    }
+    Ok((name.into(), value.into()))
+}
+
 fn profile_name(name: &str) -> Result<String, String> {
     if name.trim().is_empty() || name.contains(char::is_control) {
         return Err("expected a nonblank profile name without control characters".into());
@@ -476,9 +520,20 @@ pub(crate) enum Dns {
 /// The name of the default policy on the command line.
 const INHERIT: &str = "inherit";
 
+/// Keep the request in profiles and sandbox keys so joins reuse the owner's ID.
+pub(crate) const RANDOM_MACHINE_ID: &str = "random";
+
+/// A Linux machine ID encodes 128 bits as two hex digits per byte.
+const MACHINE_ID_DIGITS: usize = 32;
+
 impl Cli {
     pub(crate) fn validate(&self) -> Result<(), CliError> {
         self.validate_network()?;
+        if let (Some(zone), Some(tz)) = (&self.timezone, self.env.get("TZ")) {
+            if zone != tz {
+                return Err(CliError::conflict("--env TZ must agree with --timezone"));
+            }
+        }
         if self.interactive && self.detach {
             return Err(CliError::conflict(
                 "--detach leaves the app no terminal: not with -i",
@@ -496,11 +551,15 @@ impl Cli {
 
     /// The caller supplies the command and any one-off actions.
     pub(crate) fn inherit(&mut self, defaults: Cli) {
+        for (name, value) in defaults.env {
+            self.env.entry(name).or_insert(value);
+        }
         self.desktop = self.desktop.take().or(defaults.desktop);
         self.box_ = self.box_.take().or(defaults.box_);
         self.zygote = self.zygote.take().or(defaults.zygote);
         self.chdir = self.chdir.take().or(defaults.chdir);
         self.timezone = self.timezone.take().or(defaults.timezone);
+        self.machine_id = self.machine_id.take().or(defaults.machine_id);
         self.ip_route = self.ip_route.take().or(defaults.ip_route);
         self.ip6_route = self.ip6_route.take().or(defaults.ip6_route);
         self.dns = self.dns.take().or(defaults.dns);
@@ -586,9 +645,27 @@ impl Cli {
         Ok(())
     }
 
+    /// Check the machine ID in a launcher draft or parsed profile before use.
+    pub fn validate_machine_id(&self) -> Result<(), CliError> {
+        if let Some(id) = &self.machine_id {
+            if id != RANDOM_MACHINE_ID
+                && (id.len() != MACHINE_ID_DIGITS
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    || id.bytes().all(|b| b == b'0'))
+            {
+                return Err(CliError::Arguments(Cli::command().error(
+                    ErrorKind::ValueValidation,
+                    "--machine-id expects 'random' or 32 hexadecimal digits (not all zero)",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn sandbox_options(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("--timezone", self.timezone.as_deref()),
+            ("--machine-id", self.machine_id.as_deref()),
             ("--ip-route", self.ip_route.as_deref()),
             ("--ip6-route", self.ip6_route.as_deref()),
             (
@@ -837,6 +914,9 @@ impl Cli {
         if let Some(name) = &self.save_profile {
             pair(&mut a, "--save-profile", name);
         }
+        for (name, value) in &self.env {
+            pair(&mut a, "-e", &format!("{name}={value}"));
+        }
         for (on, option) in [
             (self.joining() == Joining::Interactive, "-i"),
             (self.separate, "-s"),
@@ -970,6 +1050,11 @@ pub(crate) fn parse_options(args: Vec<String>) -> Result<Cli, CliError> {
         .try_get_matches_from(std::iter::once("sandpad".to_string()).chain(args))
         .map_err(CliError::Arguments)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(CliError::Arguments)?;
+    cli.validate_machine_id()?;
+    if let Some(id) = &mut cli.machine_id {
+        id.make_ascii_lowercase();
+    }
+    cli.env.extend(cli.assignments.drain(..));
     // Clap keeps each kind of bind by itself: put them back in the order
     // given.
     let mut binds = Vec::new();
@@ -1043,6 +1128,29 @@ mod tests {
     }
 
     use crate::util::scratch;
+
+    #[test]
+    fn machine_id_normalizes_hex_and_overrides_a_profile() {
+        let upper = "0123456789ABCDEF0123456789ABCDEF";
+        let lower = "0123456789abcdef0123456789abcdef";
+        let mut opts = parse_ok(&["--machine-id", upper, "-p", "work", "app"]);
+        opts.inherit(parse_ok(&["--machine-id=random", "app"]));
+        assert_eq!(opts.machine_id.as_deref(), Some(lower));
+        assert!(opts
+            .sandbox_options()
+            .any(|pair| pair == ("--machine-id", lower)));
+        for id in [
+            "",
+            "abc",
+            "00000000000000000000000000000000",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            let error = parse_err(&["--machine-id", id, "--save-profile", "bad"]);
+            assert_eq!(error.exit_status_code(), 2);
+            assert!(error.to_string().contains("--machine-id"));
+        }
+    }
 
     #[test]
     fn desktop_identity_uses_the_launcher_filename() {
@@ -1306,6 +1414,27 @@ mod tests {
         assert_eq!(o.box_.as_deref(), Some("mybox"));
         let o = parse_ok(&["-i6", "-b", "x", "app"]);
         assert!(o.joining() == Joining::Interactive && o.ipv6);
+    }
+
+    #[test]
+    fn command_environment_keeps_literal_values_and_stops_at_the_app() {
+        let opts = parse_ok(&[
+            "-e",
+            "A=old",
+            "--env=A=x=y, $HOME",
+            "-e",
+            "_2=",
+            "app",
+            "-e",
+            "A=arg",
+        ]);
+        assert_eq!(opts.env["A"], "x=y, $HOME");
+        assert_eq!(opts.env["_2"], "");
+        assert_eq!(opts.cmd, ["app", "-e", "A=arg"]);
+        for invalid in ["A", "=v", "1A=v", "A-B=v", "A=x\0y"] {
+            parse_err(&["-e", invalid, "app"]);
+        }
+        parse_err(&["--tz", "UTC", "-e", "TZ=Europe/Paris", "app"]);
     }
 
     #[test]
@@ -1582,10 +1711,13 @@ mod tests {
         assert!(o.x11());
         assert_eq!(o.out_if(), Some("eth0"));
         // the interface comes after "=": without it the letters are options
-        for arg in ["-neth0", "-n\u{e9}th0"] {
+        for (arg, kind) in [
+            ("-neth0", ErrorKind::ValueValidation), // -n -e th0
+            ("-n\u{e9}th0", ErrorKind::UnknownArgument),
+        ] {
             assert!(
                 matches!(parse_err(&[arg, "app"]), CliError::Arguments(error)
-                if error.kind() == ErrorKind::UnknownArgument)
+                if error.kind() == kind)
             );
         }
         let o = parse_ok(&["-in", "app"]);

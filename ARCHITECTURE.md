@@ -15,6 +15,7 @@ the options do; this file says how.
 - [The daemon (`-Z`)](#the-daemon--z)
 - [Detached runs (`-d`)](#detached-runs--d)
 - [Signals and the terminal](#signals-and-the-terminal)
+- [Machine ID](#machine-id)
 - [Network (`-n`)](#network--n)
 - [The box and its system layers](#the-box-and-its-system-layers)
 - [Root on request (`-a root`)](#root-on-request--a-root)
@@ -120,6 +121,14 @@ A profile cannot name a command or request
 another profile, a save or a reset. The launcher overlays CLI settings, then checks
 the combined options before resolving resources. Only the resulting
 settings contribute to sandbox identity.
+
+The `env` table and `-e` assignments form a per-command map. The last CLI
+value wins for each name. The map stays out of sandbox identity. For a
+fresh command, `/usr/bin/env` applies it after the startup wrappers. A
+path containing `=` goes through a shell exec with the path and arguments
+passed separately. Joined commands, including daemon and detached launches,
+apply the map after the launcher's other environment edits. The editor keeps
+these settings separate from an `env` prefix on the host's Exec line.
 
 Saving previews the resulting TOML table on stderr and reads confirmation
 from stdin. After consent, Sandpad locks the containing directory, checks
@@ -590,6 +599,21 @@ before the exec: in Rust where `sandpad` forks the command itself (joined
 and approved-root commands), and by the embedded `ttyexec` where bwrap does
 the exec. `tty::Terminal` on the host remembers the previous foreground
 group and restores it afterwards.
+
+## Machine ID
+
+The CLI normalizes a fixed ID to lowercase. The sandbox shape and saved
+profiles contain that value or the literal `random`. After the join
+decision, the starting owner resolves `random` using the Linux random
+UUID source and strips the hyphens. The standalone generator in
+`scripts/generate-machine-id.sh` uses the same format.
+
+`Layer::install_machine_id` checks the effective system files and adds
+read-only memory binds after explicit shares and ownership copies. The
+plain view gets both `/etc/machine-id` and `/var/lib/dbus/machine-id`.
+In a layered box, a separate D-Bus file gets its own bind. A conventional
+link to the system ID follows the first bind. An absent D-Bus file stays
+absent. Joined commands inherit the owner's mounts.
 
 ## Time zone
 

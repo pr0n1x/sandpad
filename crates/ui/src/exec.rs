@@ -342,6 +342,21 @@ mod tests {
     }
 
     #[test]
+    fn machine_id_round_trips_with_a_profile() {
+        let launch = Launch::parse("sandpad -p work --machine-id=random app %U").unwrap();
+        assert_eq!(launch.opts.machine_id.as_deref(), Some("random"));
+        assert_eq!(Launch::parse(&launch.to_exec()).unwrap(), launch);
+    }
+
+    #[test]
+    fn command_environment_is_distinct_from_the_launcher_prefix() {
+        let launch =
+            Launch::parse(r#"env MODE=host sandpad -e "MODE=app value" app -e X=arg"#).unwrap();
+        assert_eq!(launch.opts.env["MODE"], "app value");
+        assert_eq!(Launch::parse(&launch.to_exec()).unwrap(), launch);
+    }
+
+    #[test]
     fn own_round_trips() {
         let l = Launch::parse("sandpad --own /etc/a --own=/etc/b.d -n app").unwrap();
         assert_eq!(l.opts.own, s(&["/etc/a", "/etc/b.d"]));

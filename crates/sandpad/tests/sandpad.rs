@@ -448,7 +448,7 @@ fn binds_at_their_real_paths_with_the_symlink_recreated() {
 fn relative_script_keeps_its_shared_symlink_as_the_invocation_path() {
     require!(bwrap_works(), "bubblewrap unavailable");
     let s = Scratch::new("script-link");
-    let project = s.home().join("project");
+    let project = s.home().join("project=work");
     let link = project.join("stack/compose");
     let script = project.join("stack/context/compose");
     fs::create_dir_all(script.parent().unwrap()).unwrap();
@@ -474,7 +474,7 @@ fn relative_script_keeps_its_shared_symlink_as_the_invocation_path() {
             .arg(s.box_dir())
             .arg("-W")
             .arg(&project)
-            .args([name, "--env"])
+            .args(["-e", "MODE=work", name, "--env"])
             .output()
             .unwrap();
         lines(&run)
@@ -1152,8 +1152,8 @@ fn a_detached_command_is_left_in_the_sandbox_and_keeps_a_daemon_s_up() {
     // returns at once, though what reads its output to the end waits for it
     let started = std::time::Instant::now();
     let o = s.sh(
-        &["-dZz", "det"],
-        "touch /tmp/from-detached; sleep 3; touch \"$HOME/done\"",
+        &["-dZz", "det", "-e", "MODE=detached"],
+        "touch /tmp/from-detached; sleep 3; echo \"$MODE\" > \"$HOME/done\"",
     );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -1165,7 +1165,10 @@ fn a_detached_command_is_left_in_the_sandbox_and_keeps_a_daemon_s_up() {
                ps -o ppid= -C sandpad-detach | tr -d ' ' | paste -sd,";
     assert_eq!(lines(&s.sh(&["-Zz", "det"], see)), ["kept", "1"]);
     std::thread::sleep(Duration::from_secs(4));
-    assert!(s.box_home().join("done").exists());
+    assert_eq!(
+        fs::read_to_string(s.box_home().join("done")).unwrap(),
+        "detached\n"
+    );
     // with the command the sandbox is gone
     assert_eq!(
         lines(&s.sh(
@@ -1887,6 +1890,104 @@ fn interactive_network_shell_preserves_status() {
 }
 
 #[test]
+fn fixed_machine_id_survives_separate_profile_launches() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("machine-id-fixed");
+    let id = "0123456789abcdef0123456789abcdef";
+    let saved = save_profile(
+        &s,
+        &[
+            "--save-profile",
+            "work",
+            "-s",
+            "--machine-id",
+            &id.to_uppercase(),
+        ],
+        "yes\n",
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let script = "test ! -w /etc/machine-id && test ! -w /var/lib/dbus/machine-id && \
+                  cat /etc/machine-id /var/lib/dbus/machine-id";
+    for opts in [vec!["-p", "work"], vec!["-p", "work", "--tz", "UTC"]] {
+        let out = s.sh(&opts, script);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(out.stdout, format!("{id}\n{id}\n").as_bytes());
+    }
+    let other = "fedcba9876543210fedcba9876543210";
+    assert_eq!(
+        lines(&s.sh(&["-p", "work", "--machine-id", other], script)),
+        [other, other]
+    );
+    assert!(!s.box_dir().join("etc").exists());
+    assert!(!s.box_dir().join("var").exists());
+    let conflict = s.sh(&["-p", "work", "-r", "/etc"], "echo started");
+    assert!(!conflict.status.success() && conflict.stdout.is_empty());
+    assert!(stderr(&conflict).contains("--machine-id"));
+    let plain = s.sh(&[], "cat /etc/machine-id");
+    assert!(plain.status.success());
+    assert!(plain.stdout == fs::read("/etc/machine-id").unwrap());
+}
+
+#[test]
+fn random_machine_id_is_shared_only_within_the_sandbox() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("machine-id-join");
+    let opts = ["-Z", "-z", "identity", "--machine-id", "random"];
+    let mut owner = hold(
+        &s,
+        &opts,
+        "cat /etc/machine-id > /tmp/owner-id && echo ready && exec sleep 30",
+    );
+    let joined = s.sh(
+        &opts,
+        "cat /tmp/owner-id /etc/machine-id /var/lib/dbus/machine-id",
+    );
+    let mismatch = s.sh(&["-Z", "-z", "identity"], "echo started");
+    let separate = s.sh(&["-s", "--machine-id=random"], "cat /etc/machine-id");
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, GONE_TIMEOUT);
+    let ids = lines(&joined);
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    assert_eq!(ids[0].len(), 32);
+    assert!(u128::from_str_radix(&ids[0], 16).unwrap() > 0);
+    assert_ne!(ids[0], lines(&separate)[0]);
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    assert!(stderr(&mismatch).contains("--machine-id"));
+}
+
+#[test]
+fn machine_id_preserves_layer_files_and_checks_dbus_links() {
+    require!(
+        bwrap_works() && have("fuse-overlayfs"),
+        "layers unavailable"
+    );
+    let s = Scratch::new("machine-id-layer");
+    let id = "0123456789abcdef0123456789abcdef";
+    let system = s.box_dir().join("etc/machine-id");
+    let dbus = s.box_dir().join("var/lib/dbus/machine-id");
+    for path in [&system, &dbus] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "original\n").unwrap();
+    }
+    let read = "cat /etc/machine-id /var/lib/dbus/machine-id";
+    let root = s.sh(&["--root", "--machine-id", id], read);
+    assert_eq!(lines(&root), [id, id]);
+    assert_eq!(fs::read_to_string(&system).unwrap(), "original\n");
+    assert_eq!(fs::read_to_string(&dbus).unwrap(), "original\n");
+    fs::remove_file(&dbus).unwrap();
+    std::os::unix::fs::symlink("/etc/machine-id", &dbus).unwrap();
+    let opts = ["--machine-id", id, "--tz", "UTC"];
+    assert_eq!(lines(&s.sh(&opts, read)), [id, id]);
+    fs::remove_file(&dbus).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", &dbus).unwrap();
+    let conflict = s.sh(&opts, "echo started");
+    assert!(!conflict.status.success() && conflict.stdout.is_empty());
+    assert!(stderr(&conflict).contains("--machine-id"));
+    assert_eq!(mounts_under(&s.box_dir().join(".mnt")), 0);
+}
+
+#[test]
 fn timezone_rejects_non_zones_before_start() {
     let s = Scratch::new("tz-invalid");
     for zone in [
@@ -2318,6 +2419,12 @@ fn profiles_reject_actions_bad_data_and_missing_names() {
         r#"allow = ["camera", false]"#,
         r#"allow = ["usb,root"]"#,
         r#"network = ["eth0"]"#,
+        r#"env = ["A=x"]"#,
+        r#"env = { A = 42 }"#,
+        r#"env = { "A=B" = "value" }"#,
+        r#"env = { "BAD KEY" = "value" }"#,
+        r#"machine-id = "00000000000000000000000000000000""#,
+        "machine-id = 42",
         r#"network = """#,
         r#"ipv6 = "true""#,
         "network = false\nnetwork-2 = \"eth0\"",
@@ -2340,6 +2447,37 @@ fn profiles_reject_actions_bad_data_and_missing_names() {
         .output()
         .unwrap();
     assert_eq!(reset.status.code(), Some(2));
+}
+
+#[test]
+fn command_environment_stays_with_each_run() {
+    require!(bwrap_works(), "bubblewrap unavailable");
+    let s = Scratch::new("command-env");
+    let saved = save_profile(
+        &s,
+        &[
+            "--save-profile",
+            "work",
+            "-e",
+            "A=original",
+            "--env",
+            "B=x=y, $HOME",
+        ],
+        "yes\n",
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let mut owner = hold(
+        &s,
+        &["-p", "work", "-z", "env", "-e", "PATH=/empty"],
+        r#"echo "$A $B $PATH" > /tmp/owner; echo ready; exec /bin/sleep 30"#,
+    );
+    let joined = s.sh(
+        &["-e", "A=joined", "-p", "work", "-z", "env", "--env=B="],
+        r#"cat /tmp/owner; echo "$A [${B-unset}]""#,
+    );
+    assert_eq!(unsafe { libc::kill(owner.id() as i32, libc::SIGTERM) }, 0);
+    wait_for(&mut owner, GONE_TIMEOUT);
+    assert_eq!(lines(&joined), ["original x=y, $HOME /empty", "joined []"]);
 }
 
 #[test]

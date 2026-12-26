@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
-use toml_edit::{value, Array, DocumentMut, Item, Table};
+use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
 
 /// One file shared by all boxes in the user's home.
 const FILE: &str = "sandpad/profile.toml";
@@ -81,6 +81,20 @@ fn settings(name: &str, table: &Table) -> Result<Cli, ProfileError> {
                 .ok_or_else(|| invalid(format!("'{field}' needs a string")))
         };
         match key {
+            "env" => {
+                let vars = item.as_table_like().ok_or_else(|| {
+                    invalid("'env' needs a table of variable names and strings".into())
+                })?;
+                for (name, setting) in vars.iter() {
+                    if name.contains('=') {
+                        return Err(invalid("an environment name cannot contain '='".into()));
+                    }
+                    let text = setting
+                        .as_str()
+                        .ok_or_else(|| invalid(format!("'env.{name}' needs a string")))?;
+                    args.push(format!("--env={name}={text}"));
+                }
+            }
             "network" if item.is_bool() && field == key => {
                 if item.as_bool() == Some(true) {
                     args.push("--net".into());
@@ -131,8 +145,8 @@ fn settings(name: &str, table: &Table) -> Result<Cli, ProfileError> {
                     .join(",");
                 args.push(format!("--{key}={list}"));
             }
-            "box" | "desktop" | "timezone" | "zygote" | "chdir" | "ip-route" | "ip6-route"
-            | "listen" | "bind" | "workdir" | "ro-bind" | "own" => {
+            "box" | "desktop" | "timezone" | "machine-id" | "zygote" | "chdir" | "ip-route"
+            | "ip6-route" | "listen" | "bind" | "workdir" | "ro-bind" | "own" => {
                 args.push(format!("--{key}={}", string()?));
             }
             _ => return Err(invalid(format!("unknown setting '{field}'"))),
@@ -161,12 +175,21 @@ fn profile_table(opts: &Cli) -> Table {
         ("box", &opts.box_),
         ("desktop", &opts.desktop),
         ("timezone", &opts.timezone),
+        ("machine-id", &opts.machine_id),
         ("zygote", &opts.zygote),
         ("chdir", &opts.chdir),
     ] {
         if let Some(text) = setting {
             entry(name, value(text.as_str()));
         }
+    }
+    if !opts.env.is_empty() {
+        let variables = opts
+            .env
+            .iter()
+            .map(|(name, text)| (name, text.as_str()))
+            .collect::<InlineTable>();
+        entry("env", value(variables));
     }
     if opts.net() {
         let interfaces = opts.ifaces();
@@ -344,6 +367,8 @@ mod tests {
             "--snap",
             "--tz",
             "UTC",
+            "--machine-id",
+            "random",
             "--own",
             "/one",
             "--own",
@@ -369,6 +394,26 @@ mod tests {
         assert!(saved.mediactl() && saved.camera() && saved.screencast());
         assert_eq!(saved.to_args(), original.to_args());
         assert_eq!(saved.bind_args, original.bind_args);
+    }
+
+    #[test]
+    fn command_environment_overrides_and_saves_by_name() {
+        let doc = r#"env = { A = "old", B = "keep" }"#.parse::<DocumentMut>().unwrap();
+        let mut opts = cli::parse(
+            ["-e", "A=new", "-p", "work", "-e", "C=", "app"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .unwrap();
+        opts.inherit(settings("work", doc.as_table()).unwrap());
+        assert_eq!(opts.env["A"], "new");
+        assert_eq!(opts.env["B"], "keep");
+        assert_eq!(opts.env["C"], "");
+        let saved = profile_table(&opts)
+            .to_string()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(settings("copy", saved.as_table()).unwrap().env, opts.env);
     }
 
     #[test]

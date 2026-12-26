@@ -31,6 +31,9 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 use util::{home, output, realpath_e, warn, which};
 
+/// App PATH overrides must leave the startup wrappers' command lookup intact.
+const ENV_PROGRAM: &str = "/usr/bin/env";
+
 /// How a run fails before the app has a status of its own.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -343,7 +346,8 @@ pub fn run() -> Result<ExitCode, RunError> {
     // at-spi, gvfs. Without service directories a name nobody owns just
     // doesn't exist, as on a bus-less sandbox before
     let managed_bus = identity.is_some() || opts.mediactl();
-    let bus_wrap: Vec<String> = if !managed_bus && util::exists("dbus-daemon") {
+    let private_bus = !managed_bus && util::exists("dbus-daemon");
+    let bus_wrap: Vec<String> = if private_bus {
         [
             "sh",
             "-c",
@@ -621,7 +625,19 @@ pub fn run() -> Result<ExitCode, RunError> {
     // -Z: the keeper a daemon's sandbox runs in place of an app (join.rs).
     // Not with -s: nobody joins that sandbox, it ends with its app anyway
     let daemon = opts.daemon && (!opts.separate || opts.zygote.is_some());
-    let last_wrap = bus_wrap.clone();
+    let mut last_wrap = bus_wrap;
+    if !daemon && !opts.env.is_empty() {
+        last_wrap.push(ENV_PROGRAM.into());
+        last_wrap.extend(
+            opts.env
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        // env treats even an absolute path containing '=' as another assignment.
+        if app.as_os_str().as_encoded_bytes().contains(&b'=') {
+            last_wrap.extend(["/bin/sh", "-c", r#"exec "$0" "$@""#].map(String::from));
+        }
+    }
     let keeper = if daemon {
         let (fd, a, inside) = join::keeper_args(&runtime)?;
         args.extend(a);
@@ -647,7 +663,7 @@ pub fn run() -> Result<ExitCode, RunError> {
     // preload works inside too (/usr is bound) and silently overrides the
     // app's own decoration setting (e.g. firefox's titlebar checkbox): strip
     // it. --root prepends the shim
-    if bus_wrap.is_empty() && !managed_bus {
+    if !private_bus && !managed_bus {
         push(&mut args, &["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
     } else {
         push(
@@ -829,6 +845,11 @@ pub fn run() -> Result<ExitCode, RunError> {
                 }
             }
         }
+        env.extend(
+            opts.env
+                .iter()
+                .map(|(name, value)| join::EnvEdit::Set(name.into(), value.into())),
+        );
         let chdir = opts.start_dir();
         let chdir = chdir.as_deref();
         let code = join::run(&target, &app, &app_args, &env, chdir, opts.joining(), &caps);
@@ -918,6 +939,9 @@ pub fn run() -> Result<ExitCode, RunError> {
         (None, _) => {}
     }
     drop(registry);
+    if let Some(setting) = &opts.machine_id {
+        layer.install_machine_id(setting, &bound, &mut args, &mut data_fds)?;
+    }
     // what bwrap runs: the app, or for the daemon the keeper
     let (app, app_args, tty_wrap) = match (&keep, &keeper) {
         (Some(_), Some(keeper)) => (keeper.clone(), Vec::new(), Vec::new()),

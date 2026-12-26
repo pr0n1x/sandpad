@@ -152,6 +152,24 @@ Options stop at the app: everything after it is passed through verbatim.
 Use `--` before the app if its name starts with `-`. See [Profiles](#profiles)
 for `-p NAME` and `--save-profile NAME`.
 
+- `-e NAME=VALUE`, `--env NAME=VALUE` — set a variable for this command
+  and its children. Repeat for more variables. The last value for each
+  name wins. Other inherited variables remain subject to Sandpad's
+  usual environment edits. Names start with an ASCII letter or underscore
+  and continue with ASCII letters, digits or underscores. Sandpad takes
+  everything after the first `=` literally, including an empty value.
+  Quote values to protect them from your shell.
+
+  ```sh
+  sandpad -e MODE=review --env 'LABEL=one two=three' -e EMPTY= printenv MODE LABEL EMPTY
+  ```
+
+  The launcher looks up the app using the host's PATH. To find a command
+  on the box's PATH, use `sandpad -e PATH="$HOME/.local/bin:/usr/bin:/bin" env myapp`.
+  An explicit `TZ` must agree with `--timezone` when both are given.
+  Keep secrets out of these options. Values can appear in process arguments,
+  shell history, desktop entries, profile previews and saved profiles.
+
 - `--desktop FILE` — identify the launcher by the filename of a local
   desktop entry. In a desktop entry, use `%k` as a separate argument.
 
@@ -197,7 +215,7 @@ for `-p NAME` and `--save-profile NAME`.
   for one set of options: a run with the same ID but other options that
   shape the sandbox (the box, binds, `-n`, `-6`, `-l`, `-x`, `-a`, `--own`,
   `--root`, `--snap`, `--timezone`, `--dns`, `--ip-route`, `--ip6-route`,
-  `--no-map-gw`)
+  `--no-map-gw`, `--machine-id`)
   doesn't join and doesn't start — it exits with status 1, listing the
   options only the running sandbox has and the ones only the new run has.
 - `-Z`, `--daemon` — keep the sandbox until its *last* command exits. A sandbox
@@ -248,6 +266,19 @@ for `-p NAME` and `--save-profile NAME`.
   setting. An override needs bubblewrap with read-only overlay support.
   If a saved box file hides the selected link or its mountpoint, sandpad
   reports the conflict and leaves the saved files intact.
+- `--machine-id ID` — present a private, read-only `/etc/machine-id`.
+  Supply 32 hexadecimal digits (not all zero) or `random`. Sandpad writes
+  lowercase digits with a trailing newline. The D-Bus machine ID at
+  `/var/lib/dbus/machine-id` matches in a plain sandbox and in a layered
+  box where that file exists. A conflicting directory bind, a missing or
+  nonregular system ID file or an unexpected D-Bus link stops startup.
+  Omitting this option leaves the system files as they are.
+
+  `random` generates one ID per new sandbox. Joined commands see the
+  same ID. A fixed ID survives separate launches when saved in a
+  [profile](#profiles). This option covers these two file paths only.
+  The kernel boot ID, hardware information and replies from host services
+  remain outside its scope.
 - `-b NAME|DIR`, `--box NAME|DIR` — the box to use (created if missing): a
   bare NAME means `~/sandpad/NAME`, anything containing a slash is taken
   as a directory. Without it the app uses the shared box
@@ -733,6 +764,23 @@ sandpad -p work date
 sandpad -p work --tz Asia/Tokyo date
 ```
 
+For a fixed machine ID per box, generate one ID when creating each
+profile. Run this from the source checkout, then confirm the save.
+
+```sh
+sandpad -b project-a --machine-id "$(scripts/generate-machine-id.sh)" --save-profile project-a
+sandpad -p project-a cat /etc/machine-id
+```
+
+For an existing profile, load it first to preserve its other settings.
+
+```sh
+sandpad -p work --machine-id "$(scripts/generate-machine-id.sh)" --save-profile work
+```
+
+Use `-p work` for subsequent runs. The `machine-id` string belongs to the
+profile. Selecting a box with `-b` alone does not load profile settings.
+
 For a tunnel, save its network settings once and override DNS per run.
 
 ```sh
@@ -759,6 +807,7 @@ dns = "1.1.1.1"
 [work]
 box = "work"
 timezone = "UTC"
+env = { MODE = "review", LANG = "C.UTF-8" }
 
 [devices]
 allow = ["camera", "usb"]
@@ -774,6 +823,10 @@ For `allow`, use one permission per array element. Sandpad also reads
 `allow = "camera"` and `allow = "camera,usb"`. Saving writes an array
 even for one permission, such as `allow = ["camera"]`. An empty array
 grants nothing through `allow`. X11 has its own switch, `x11 = true`.
+
+The `env` table maps names to strings. For example,
+`sandpad -p work -e MODE=test printenv MODE LANG` keeps the profile's
+language and prints `test` and `C.UTF-8`. Saving a copy includes both values.
 
 To repeat `network`, `listen`, `bind`, `ro-bind`, `workdir` or `own`,
 add a suffix such as `network-2` or `bind-3`. File order determines
@@ -799,11 +852,11 @@ network — as the same uid, with the same environment, working directory
 and is killed when the sandbox ends. `-s` starts a separate one as before.
 
 What has to match is every option that decides what the app would see
-inside: the box, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
+inside: the box, `--machine-id`, the `-w`/`-W`/`-r` binds, `-n` and its interface, `-6`,
 `-l`, `-x`, `-a`, `--root`, `--snap` (given, or turned on by a snap app).
 With `-a dndwhost` the display socket and bind order also have to match.
 With `-a docker` the selected daemon socket must also match. The command,
-`-c`, `-i`, `-d` and other environment settings don't count. What a sandbox
+`-c`, `-i`, `-d`, `-e` and other environment settings don't count. What a sandbox
 has because of its app — an app outside every bind bound in by itself
 (see below) — is recorded with it, and a command joins if the sandbox has
 what it needs: a shell joins such an app's sandbox, the app doesn't join

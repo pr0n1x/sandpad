@@ -54,6 +54,8 @@ pub enum BoxError {
     ZoneConflict,
     #[error("the box's /etc/resolv.conf symlink conflicts with the host resolver path")]
     ResolverConflict,
+    #[error("--machine-id: cannot safely override {path} in this filesystem layout")]
+    MachineIdConflict { path: PathBuf },
     #[error("fuse-overlayfs failed to mount {dir}")]
     Mount { dir: PathBuf },
     #[error(
@@ -159,6 +161,8 @@ pub fn has_layer(b: &BoxDir) -> bool {
 pub struct Layer {
     /// The effective /etc, including the box's own resolver file.
     etc: PathBuf,
+    /// Only a system layer brings a host D-Bus machine ID into /var.
+    var: Option<PathBuf>,
     /// bwrap arguments binding the layered views (or the plain ro-binds)
     pub args: Vec<OsString>,
     /// this sandbox's share of the box's layers: held while it runs, and
@@ -167,6 +171,80 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Bind one read-only ID at both standard locations after user mounts.
+    /// A conventional D-Bus symlink already follows the /etc override.
+    pub fn install_machine_id(
+        &self,
+        setting: &str,
+        binds: &[crate::cli::Bind],
+        args: &mut Vec<OsString>,
+        fds: &mut Vec<OwnedFd>,
+    ) -> Result<(), BoxError> {
+        let system = Path::new("/etc/machine-id");
+        let dbus = Path::new("/var/lib/dbus/machine-id");
+        for path in [system, dbus] {
+            if binds.iter().any(|bind| {
+                path.starts_with(&bind.real)
+                    || bind
+                        .symlink_from
+                        .as_ref()
+                        .is_some_and(|alias| path.starts_with(alias))
+            }) {
+                return Err(BoxError::MachineIdConflict { path: path.into() });
+            }
+        }
+        if !fs::symlink_metadata(self.etc.join("machine-id")).is_ok_and(|meta| meta.is_file()) {
+            return Err(BoxError::MachineIdConflict {
+                path: system.into(),
+            });
+        }
+        let id = if setting == crate::cli::RANDOM_MACHINE_ID {
+            let path = Path::new("/proc/sys/kernel/random/uuid");
+            fs::read_to_string(path)
+                .map_err(|source| BoxError::Open {
+                    path: path.into(),
+                    source,
+                })?
+                .replace('-', "")
+        } else {
+            format!("{setting}\n")
+        };
+        let mut bind = |dest: &Path| -> Result<(), BoxError> {
+            let (fd, mount) =
+                crate::util::memfd_bind_args("sandpad-machine-id", id.as_bytes(), "0444", dest)?;
+            fds.push(fd);
+            args.extend(mount);
+            Ok(())
+        };
+        bind(system)?;
+        if let Some(var) = &self.var {
+            // Avoid following a box-controlled parent symlink on the host or
+            // creating persistent mountpoints in a layer with no D-Bus file.
+            for entry in ["lib", "lib/dbus", "lib/dbus/machine-id"] {
+                let path = var.join(entry);
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(source) => return Err(BoxError::Open { path, source }),
+                };
+                if entry == "lib/dbus/machine-id" {
+                    if meta.is_file() {
+                        break;
+                    }
+                    if fs::read_link(path).is_ok_and(|target| {
+                        target == system || target == Path::new("../../../etc/machine-id")
+                    }) {
+                        return Ok(());
+                    }
+                } else if meta.is_dir() {
+                    continue;
+                }
+                return Err(BoxError::MachineIdConflict { path: dbus.into() });
+            }
+        }
+        bind(dbus)
+    }
+
     /// A box can replace the host's symlink with a regular file. Only
     /// follow a symlink when its target is also the host's resolver.
     pub fn resolver_path(&self) -> Result<PathBuf, BoxError> {
@@ -336,10 +414,11 @@ fn fusermount(opts: &[&str], mnt: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The plain system: host dirs bound read-only, no /var.
+/// The plain system binds /usr, /opt and /etc read-only.
 pub fn plain() -> Layer {
     Layer {
         etc: "/etc".into(),
+        var: None,
         args: [
             "--ro-bind",
             "/usr",
@@ -393,7 +472,7 @@ pub fn mount_layer(b: &BoxDir, root: bool, timezone: Option<&Path>) -> Result<La
         return Err(BoxError::NoFuseOverlayfs);
     }
     let mut lock = LayerLock::acquire(b)?;
-    // /var only exists in the sandbox with a layer: package managers need it.
+    // Package managers need the layered /var.
     // dpkg's and apt's lock files are root-only on the host, so they can't be
     // copied up to be opened for writing; shadow them with empty box files
     for f in [
@@ -429,6 +508,7 @@ pub fn mount_layer(b: &BoxDir, root: bool, timezone: Option<&Path>) -> Result<La
     let mode = if root { "root" } else { "user" };
     let mut layer = Layer {
         etc: "/etc".into(),
+        var: None,
         args: Vec::new(),
         lock: None,
     };
@@ -495,6 +575,8 @@ pub fn mount_layer(b: &BoxDir, root: bool, timezone: Option<&Path>) -> Result<La
         }
         if d == "etc" {
             layer.etc = mnt.clone();
+        } else if d == "var" {
+            layer.var = Some(mnt.clone());
         }
         layer
             .args

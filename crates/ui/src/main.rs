@@ -346,6 +346,7 @@ impl SandpadUi {
         }
         let opts = d.opts(cx);
         opts.validate_network()?;
+        opts.validate_machine_id()?;
         let dir = desktop::user_applications_dir();
         let id = text(&d.id);
         // before anything is drawn or written: is the file name free?
