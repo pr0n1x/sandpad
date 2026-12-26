@@ -1,3 +1,11 @@
+sandpad (0.8.0-1~ppa1~resolute1) resolute; urgency=medium
+
+  * Require -a desktop or individual Wayland, GPU, audio and appearance grants.
+  * Resolve permission dependencies in the launcher and editor.
+  * Replace --desktop with --app-id for direct IDs and desktop entry locations.
+
+ -- Maxim Makarov <maxim.pronix@gmail.com>  Sat, 26 Dec 2026 15:22:48 +0700
+
 sandpad (0.7.3-1~ppa1~resolute1) resolute; urgency=medium
 
   * Set command environment variables with -e, --env and profile defaults.

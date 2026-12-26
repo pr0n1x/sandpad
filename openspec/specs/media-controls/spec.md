@@ -62,10 +62,10 @@ Failure to establish local media support SHALL stop a granted launch with a diag
 
 ### Requirement: Media player launcher identity
 
-With `mediactl`, Sandpad SHALL expose the effective desktop ID of the player owner's launch as both MPRIS `DesktopEntry` and `Identity`. Otherwise it SHALL use the sandbox label for `Identity` and omit `DesktopEntry`. The player SHALL retain its own unique Sandpad bus name independent of the ID. Private identity claims and launcher paths SHALL stay private.
+With `mediactl`, Sandpad SHALL expose the effective application ID of the player owner's launch as both MPRIS `DesktopEntry` and `Identity`. Otherwise it SHALL use the sandbox label for `Identity` and omit `DesktopEntry`. The player SHALL retain its own unique Sandpad bus name independent of the ID. Private identity claims and launcher paths SHALL stay private.
 
 #### Scenario: Explicit launcher
-- **WHEN** a player reports its own name after a launch with `--desktop file:///home/me/Apps/firefox-runet.desktop`
+- **WHEN** a player reports its own name after a launch with `--app-id file:///home/me/Apps/firefox-runet.desktop`
 - **THEN** both host properties equal `firefox-runet`
 - **AND** the host sees no track metadata
 

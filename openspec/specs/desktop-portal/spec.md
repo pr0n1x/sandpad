@@ -38,7 +38,7 @@ Sandpad SHALL keep private application communication available. Only granted met
 
 ### Requirement: Launcher attribution
 
-Descendants SHALL inherit their launcher's identity. An explicit `--desktop` SHALL register the derived ID before the first portal request on a host connection. On failure Sandpad SHALL reject the request and report the error. Without this option it SHALL omit registration. Neither identity SHALL affect sandbox matching.
+Descendants SHALL inherit their launcher's identity. An explicit `--app-id` SHALL register the effective ID before the first portal request on a host connection. On failure Sandpad SHALL reject the request and report the error. Without this option it SHALL omit registration. Neither identity SHALL affect sandbox matching.
 
 #### Scenario: A second launcher
 - **WHEN** a joined launch hands work to a running instance

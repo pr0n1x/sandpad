@@ -8,7 +8,7 @@ Let users drag reachable files between native Wayland apps while preserving the 
 
 ### Requirement: Opt-in file translation
 
-Sandpad SHALL enable native Wayland file drag translation through `-a dndwhost` in the CLI, profiles and launcher editor. The grant SHALL affect sandbox matching. Omission SHALL preserve the normal Wayland path. Translation SHALL leave clipboard and unrelated non-file transfers unchanged.
+Sandpad SHALL enable native Wayland file drag translation through `-a dndwhost` in the CLI, profiles and launcher editor. The grant SHALL affect sandbox matching. Translation SHALL imply Wayland via the relay. The direct socket SHALL be mounted only with Wayland access and no translation. Translation SHALL leave clipboard and unrelated non-file transfers unchanged.
 
 #### Scenario: Explicit grant
 - **WHEN** a caller requests translation for a running named sandbox without it
